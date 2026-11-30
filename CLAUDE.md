@@ -23,5 +23,9 @@ Shared by every project via devtools. A project's own CLAUDE.md adds specifics a
 ## Dev review before pushing
 Run `make review`: it starts the app on this host bound to all interfaces and prints the LAN and Tailscale URLs (plus HTTPS when the project sets `REVIEW_HTTPS`, needed for mic, GPS and service workers). Give the developer the URLs and what to try, and leave it running until they reply. New projects pick a free `REVIEW_PORT` (`sak ports` shows what's taken).
 
+## Project notes and TODOs
+- Projects with `notes/`: the SessionStart hook (`sak session note`) injects the latest session note; read it before starting.
+- Projects whose `TODO.md` has a `## User Input` section: whenever you read `TODO.md`, first move each raw item there into the right category table (make a new category if none fits), with today's date as `Added`, then delete it from `## User Input`.
+
 ## Commands
 Every project: `make help` lists targets; `make dev`, `make test`, `make lint`, `make fmt`, `make review`, `make setup`. Logic specific to one project lives in its `tools/` (Python), called from the Makefile. Logic shared between projects belongs in devtools' `sak`; extend it, don't copy scripts between repos.
