@@ -9,6 +9,7 @@ COMMANDS = {
     "urls": ("sak.review", "main"),
     "ports": ("sak.review", "ports"),
     "setup": ("sak.setup", "main"),
+    "session": ("sak.session", "main"),
 }
 USAGE = """usage: sak <command> [args]
 
@@ -18,6 +19,7 @@ USAGE = """usage: sak <command> [args]
   urls [--https] PORT              print LAN + Tailscale review URLs
   ports                            REVIEW_PORT of every project, flag clashes
   setup                            use the shared git hooks in this repo
+  session note|dirty               Claude Code SessionStart / Stop hooks
 """
 
 
