@@ -7,6 +7,7 @@ In a project's .claude/settings.json:
 
 import datetime
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -16,10 +17,19 @@ def _git(*args: str) -> str | None:
     return r.stdout if r.returncode == 0 else None
 
 
+def _note_date(p: Path) -> tuple[str, str]:
+    """Sort key: the YYYY-MM-DD in the name (whatever the prefix), then the name; undated first."""
+    m = re.search(r"\d{4}-\d{2}-\d{2}", p.stem)
+    return (m.group() if m else "", p.name)
+
+
 def latest_note(root: Path, today: str) -> Path | None:
-    """Newest notes/*.md by its dated name, skipping today's (still being written)."""
+    """Newest notes/*.md by the date in its name, skipping today's (still being written).
+
+    Names don't decide alone: session-2026-04-22.md is older than 2026-05-26.md.
+    """
     notes = [p for p in (root / "notes").glob("*.md") if today not in p.stem]
-    return max(notes, key=lambda p: p.name, default=None)
+    return max(notes, key=_note_date, default=None)
 
 
 def main(argv: list[str]) -> int:

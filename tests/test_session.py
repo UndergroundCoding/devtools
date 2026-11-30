@@ -83,3 +83,16 @@ def test_latest_note_skips_today_with_a_prefix(repo):
     _note(repo, "session-2026-11-29.md", "yesterday", 100)
     _note(repo, "session-2026-11-30.md", "today", 200)
     assert session.latest_note(repo, today="2026-11-30").name == "session-2026-11-29.md"
+
+
+def test_latest_note_compares_dates_across_name_styles(repo):
+    # bogo_deals has session-YYYY-MM-DD.md from April and YYYY-MM-DD.md after
+    _note(repo, "session-2026-04-22.md", "old style", 300)
+    _note(repo, "2026-05-26.md", "newest", 100)
+    assert session.latest_note(repo, today="2026-11-30").name == "2026-05-26.md"
+
+
+def test_latest_note_undated_names_come_first(repo):
+    _note(repo, "ideas.md", "not a session note", 300)
+    _note(repo, "2026-05-26.md", "dated", 100)
+    assert session.latest_note(repo, today="2026-11-30").name == "2026-05-26.md"
