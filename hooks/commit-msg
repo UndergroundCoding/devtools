@@ -1,0 +1,8 @@
+#!/bin/sh
+# Shared hook (core.hooksPath): Conventional Commits check, then any repo-local hook.
+sak="$(dirname "$0")/../bin/sak"
+"$sak" commit-msg "$1" || exit 1
+local_hook="$(git rev-parse --git-dir)/hooks/commit-msg"
+if [ -x "$local_hook" ]; then
+	exec "$local_hook" "$@"
+fi

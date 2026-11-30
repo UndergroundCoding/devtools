@@ -1,0 +1,11 @@
+#!/bin/sh
+# Shared hook (core.hooksPath): lint staged files in repos that opted in with a
+# .devtools file, then any repo-local hook.
+sak="$(dirname "$0")/../bin/sak"
+if [ -f "$(git rev-parse --show-toplevel)/.devtools" ]; then
+	"$sak" lint --staged || exit 1
+fi
+local_hook="$(git rev-parse --git-dir)/hooks/pre-commit"
+if [ -x "$local_hook" ]; then
+	exec "$local_hook" "$@"
+fi
