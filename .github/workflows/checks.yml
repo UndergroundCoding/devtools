@@ -1,0 +1,47 @@
+# Reusable: commit messages + lint, the server-side twin of the git hooks.
+# Caller:
+#   checks:
+#     uses: UndergroundCoding/devtools/.github/workflows/checks.yml@v1
+name: checks
+
+on:
+  workflow_call:
+    inputs:
+      devtools-ref:
+        description: devtools version to run (tag, branch or sha)
+        type: string
+        default: v1
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: UndergroundCoding/devtools
+          ref: ${{ inputs.devtools-ref }}
+          path: _devtools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/devtools
+          key: devtools-tools-${{ hashFiles('_devtools/sak/tools.py') }}
+      - name: Install pinned tools
+        run: _devtools/bin/sak doctor --install
+      - name: Commit messages
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then range="$PR_BASE..$PR_HEAD"; else range="$BEFORE..$SHA"; fi
+          _devtools/bin/sak commit-msg --range "$range"
+      - name: Lint and format
+        run: _devtools/bin/sak lint --all

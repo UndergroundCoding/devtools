@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+    with:
+      devtools-ref: ${{ github.sha }}
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install pytest pytest-cov
+      - run: python -m pytest
+
+  release:
+    needs: [checks, test]
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/release.yml
+    with:
+      major-tag: true
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write

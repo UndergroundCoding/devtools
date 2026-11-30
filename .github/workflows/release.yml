@@ -1,0 +1,75 @@
+# Reusable: semantic-release from Conventional Commits. Tags vX.Y.Z and creates a GitHub
+# Release; never commits back to the repo. feat → minor, fix/perf → patch,
+# BREAKING CHANGE → major; anything else releases nothing.
+# Caller (the job must grant these permissions):
+#   release:
+#     needs: [checks, test]
+#     if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+#     uses: UndergroundCoding/devtools/.github/workflows/release.yml@v1
+#     permissions: { contents: write, issues: write, pull-requests: write }
+#   deploy:
+#     needs: release
+#     if: needs.release.outputs.released == 'true'
+name: release
+
+on:
+  workflow_call:
+    inputs:
+      major-tag:
+        description: also move the vN tag to each new release (for repos used as @vN)
+        type: boolean
+        default: false
+    outputs:
+      released:
+        value: ${{ jobs.release.outputs.released }}
+      version:
+        value: ${{ jobs.release.outputs.version }}
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      released: ${{ steps.semantic.outputs.new_release_published }}
+      version: ${{ steps.semantic.outputs.new_release_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Release config (shared, not stored in the repo)
+        env:
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          cat > .releaserc.json <<JSON
+          {
+            "branches": ["$BRANCH"],
+            "plugins": [
+              "@semantic-release/commit-analyzer",
+              "@semantic-release/release-notes-generator",
+              "@semantic-release/github"
+            ]
+          }
+          JSON
+      - id: semantic
+        uses: cycjimmy/semantic-release-action@v4
+        with:
+          semantic_version: 24
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Move major tag
+        if: inputs.major-tag && steps.semantic.outputs.new_release_published == 'true'
+        env:
+          MAJOR: ${{ steps.semantic.outputs.new_release_major_version }}
+        run: |
+          git tag -f "v$MAJOR"
+          git push -f origin "v$MAJOR"
