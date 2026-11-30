@@ -159,9 +159,9 @@ def test_main(monkeypatch):
     assert seen == [(8095, False), (8095, True)]
 
 
-def test_wait_for_retries_until_listening(monkeypatch):
+def test_wait_for_retries_until_responding(monkeypatch):
     answers = iter([False, False, True])
-    monkeypatch.setattr(review, "listening", lambda p: next(answers))
+    monkeypatch.setattr(review, "responding", lambda p: next(answers))
     naps = []
     monkeypatch.setattr(review.time, "sleep", naps.append)
     assert review.wait_for(8095, timeout=5)
@@ -169,7 +169,7 @@ def test_wait_for_retries_until_listening(monkeypatch):
 
 
 def test_wait_for_gives_up(monkeypatch):
-    monkeypatch.setattr(review, "listening", lambda p: False)
+    monkeypatch.setattr(review, "responding", lambda p: False)
     clock = iter(range(100))
     monkeypatch.setattr(review.time, "monotonic", lambda: next(clock))
     monkeypatch.setattr(review.time, "sleep", lambda s: None)
@@ -179,3 +179,58 @@ def test_wait_for_gives_up(monkeypatch):
 def test_tailnet_without_ipv4():
     ts = json.dumps({"Self": {"DNSName": "box.ts.net.", "TailscaleIPs": ["fd7a::1"]}})
     assert review.tailnet(Out({"tailscale status": ts})) == (None, "box.ts.net")
+
+
+def _serve(handler_cls):
+    import http.server
+    import threading
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), handler_cls)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_responding_true_for_any_http_status():
+    import http.server
+
+    class Redirect(http.server.BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(302)
+            self.send_header("Location", "/login")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = _serve(Redirect)
+    try:
+        assert review.responding(srv.server_address[1])
+    finally:
+        srv.shutdown()
+
+
+def test_responding_false_when_socket_accepts_then_drops():
+    # what Docker's port proxy does while the app inside isn't up yet
+    import threading
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen()
+
+    def drop():
+        conn, _ = s.accept()
+        conn.close()
+
+    threading.Thread(target=drop, daemon=True).start()
+    try:
+        assert not review.responding(s.getsockname()[1])
+    finally:
+        s.close()
+
+
+def test_responding_false_when_nothing_listens():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    assert not review.responding(port)

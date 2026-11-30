@@ -4,6 +4,7 @@ Nothing host-specific is stored here: addresses are detected at run time, and ea
 project declares its port as `REVIEW_PORT := N` in its Makefile.
 """
 
+import http.client
 import json
 import os
 import re
@@ -45,10 +46,24 @@ def listening(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def wait_for(port: int, timeout: float = 15) -> bool:
-    """True once something accepts connections on the port (servers can take a moment)."""
+def responding(port: int) -> bool:
+    """True once an HTTP server answers (any status). A bare TCP accept isn't enough:
+    Docker's port proxy accepts connections before the app inside is up."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("HEAD", "/")
+        conn.getresponse()
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+    return True
+
+
+def wait_for(port: int, timeout: float = 30) -> bool:
+    """True once the app on the port answers HTTP (servers can take a moment to start)."""
     deadline = time.monotonic() + timeout
-    while not listening(port):
+    while not responding(port):
         if time.monotonic() > deadline:
             return False
         time.sleep(0.5)
