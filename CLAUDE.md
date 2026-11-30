@@ -9,8 +9,8 @@ Shared by every project via devtools. A project's own CLAUDE.md adds specifics a
 - Never rewrite pushed history. Never commit secrets.
 - The shared git hooks check messages and lint staged files. Never use `--no-verify`; fix what they report.
 
-## Pushing is gated
-**Never push (commits or tags) without the developer's explicit OK for that push.** When asking, list the commits and say what the push triggers (release, deploy, or nothing). An OK covers that push only.
+## Pushing and deploying are gated
+**Never push (commits or tags) or deploy by hand without the developer's explicit OK for that push or deploy.** When asking, list the commits and say what the push triggers (release, deploy, or nothing). An OK covers that one push or deploy only.
 
 ## TDD and coverage
 - Red → green → refactor: write or change the test, run it and see it fail, then write the minimum code that passes.
