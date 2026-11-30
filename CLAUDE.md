@@ -1,0 +1,27 @@
+# Engineering rules (all projects)
+
+Shared by every project via devtools. A project's own CLAUDE.md adds specifics and wins on conflict.
+
+## Commits
+- Claude owns the commit history: how work is split, the messages, and tidying *unpushed* commits. One logical change per commit, committed as soon as it's complete; never bundle unrelated changes.
+- Conventional Commits: `type(scope)!: subject`. Types: `feat` `fix` `perf` `refactor` `style` `test` `docs` `build` `ci` `chore` `revert`. Scope (optional) is the area of the repo, e.g. `feat(calendar): …`. `feat`/`fix`/`perf`/`BREAKING CHANGE:` cut a release (and deploy, where the project deploys on release); other types never do.
+- Keep the `Co-Authored-By` trailer.
+- Never rewrite pushed history. Never commit secrets.
+- The shared git hooks check messages and lint staged files. Never use `--no-verify`; fix what they report.
+
+## Pushing is gated
+**Never push (commits or tags) without the developer's explicit OK for that push.** When asking, list the commits and say what the push triggers (release, deploy, or nothing). An OK covers that push only.
+
+## TDD and coverage
+- Red → green → refactor: write or change the test, run it and see it fail, then write the minimum code that passes.
+- Aim for 100% line and branch coverage of what you add or change; `make test` enforces the project's threshold. Test what is feasible. Code that can't reasonably be tested (hardware I/O, vendor code, thin glue to an external service) gets an inline exclusion with the reason, and you mention it in your summary.
+- While working, run the tests relevant to the change; run `make test` before asking to push.
+
+## Lint and format
+`make fmt` fixes, `make lint` checks (ruff, biome, clang-format, shellcheck + shfmt, default styles, pinned versions). Exclude vendor/generated files in `.gitattributes` with `path -lint`.
+
+## Dev review before pushing
+Run `make review`: it starts the app on this host bound to all interfaces and prints the LAN and Tailscale URLs (plus HTTPS when the project sets `REVIEW_HTTPS`, needed for mic, GPS and service workers). Give the developer the URLs and what to try, and leave it running until they reply. New projects pick a free `REVIEW_PORT` (`sak ports` shows what's taken).
+
+## Commands
+Every project: `make help` lists targets; `make dev`, `make test`, `make lint`, `make fmt`, `make review`, `make setup`. Logic specific to one project lives in its `tools/` (Python), called from the Makefile. Logic shared between projects belongs in devtools' `sak`; extend it, don't copy scripts between repos.
