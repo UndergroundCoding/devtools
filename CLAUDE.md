@@ -15,7 +15,7 @@ Shared by every project via devtools. A project's own CLAUDE.md adds specifics a
 ## TDD and coverage
 - Red → green → refactor: write or change the test, run it and see it fail, then write the minimum code that passes.
 - Aim for 100% line and branch coverage of what you add or change; `make test` enforces the project's threshold. Test what is feasible. Code that can't reasonably be tested (hardware I/O, vendor code, thin glue to an external service) gets an inline exclusion with the reason, and you mention it in your summary.
-- While working, run the tests relevant to the change; run `make test` before asking to push.
+- On a feature branch, run only the tests relevant to the change, including before pushing that branch. Run the full `make test` only before merging into the default branch (main/master).
 
 ## Lint and format
 `make fmt` fixes, `make lint` checks (ruff, biome, clang-format, shellcheck + shfmt, default styles, pinned versions). Exclude vendor/generated files in `.gitattributes` with `path -lint`.
