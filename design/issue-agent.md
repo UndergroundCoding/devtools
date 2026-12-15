@@ -16,6 +16,9 @@ Status: design, 2026-12-14. First project: resume_tailor. Second: bogo_deals.
 | Alert | WhatsApp message to the maintainer, sent by the script (not an agent) |
 | Who decides the next step after triage | The script, from triage.md's validated fields. Agents never start anything. |
 | Where agents run | Every stage (triage and fix) in the sandbox container |
+| Alert target | The maintainer's own WhatsApp number |
+| Claude credentials | Subscription login for now (API key later) |
+| Cost | No daily limit for now; every agent call's usage is recorded (see Usage) |
 | When it runs | As each report comes in (see Trigger) |
 | Does the reporter hear back | No |
 | First project | resume_tailor, then bogo_deals |
@@ -248,6 +251,14 @@ ceiling. Over a cap, reports queue up.
   the project.
 - Container escape: Docker is a reasonable boundary, not a perfect one (see Hardening).
 
+## Usage
+
+Every agent call records the Claude CLI's JSON result (`--output-format json`): model(s),
+input/output/cache tokens, cost estimate, duration, turns, error, plus project, report
+id and stage. Same fields resume_tailor's `token_usage` table already stores. Written to
+`log.jsonl` per report now; which shared library/store to use for graphs and cost
+analysis across projects is still to be chosen.
+
 ## Config per project
 
 `.devtools-issues.toml` in the project (committed):
@@ -278,7 +289,7 @@ command, and the caps.
 
 - Feed endpoint auth for resume_tailor (static bearer token stored on the host, or
   reuse an admin check).
-- API key vs subscription login for the proxy to inject (a dedicated API key with its
-  own spend limit is simplest to scope).
-- Cost ceiling per day.
-- The maintainer's own WhatsApp chat as the alert target.
+- Whether the proxy can inject a subscription token (the CLI may insist on having one;
+  fallback: a revocable `claude setup-token` token inside the container, which can only
+  reach the Claude API or the output files).
+- Usage logging library (see Usage).
