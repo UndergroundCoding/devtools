@@ -13,6 +13,9 @@ Status: design, 2026-12-14. First project: resume_tailor. Second: bogo_deals.
 | Question | Decision |
 |---|---|
 | Where the maintainer sees results and questions | Files on disk (the inbox below). Not TODO.md. |
+| Alert | WhatsApp message to the maintainer, sent by the script (not an agent) |
+| Who decides the next step after triage | The script, from triage.md's validated fields. Agents never start anything. |
+| Where agents run | Every stage (triage and fix) in the sandbox container |
 | When it runs | As each report comes in (see Trigger) |
 | Does the reporter hear back | No |
 | First project | resume_tailor, then bogo_deals |
@@ -25,16 +28,22 @@ project website ──► project's own storage (unchanged)
                          │
         make issues-fetch AFTER=<cursor>   (project adapter, JSON lines)
                          │
-sak issues watch ──► inbox/<project>/<id>/report.json
+sak issues watch (script) ── clean ──► inbox/<project>/<id>/report.json
                          │
-               triage (read-only)  ──► triage.md
-                 │            │
-           confident bug    anything else
-                 │            │
-       fix (sandboxed)      question.md ──► maintainer writes answer.md ──► resumes
+        triage agent, sandbox, read-only ──► triage.md
+                         │
+        script validates triage.md, sends the WhatsApp alert, decides:
+                 │                 │                    │
+           bug, high/medium    unclear, feature,   not-a-bug, duplicate,
+                 │             flagged, invalid     junk: filed
+                 │                 │
+        fix agent, sandbox     question.md ──► maintainer writes answer.md ──► resumes
                  │
-           mr.md + branch fix/issue-<id>
+           mr.md + branch fix/issue-<id> ──► second WhatsApp alert
 ```
+
+Everything outside the two agent boxes is plain code (`sak issues`). The agents' only
+outputs are files; they can't run the script, start a stage or send a message.
 
 ### 1. Intake: per project, unchanged storage
 
@@ -71,28 +80,74 @@ that call cheap: an authenticated `GET` feed endpoint (resume_tailor) or a direc
 Supabase query with a server key (bogo_deals), not `fly ssh` every minute. New reports
 are processed one at a time per project, in order.
 
-### 3. Triage (read-only)
+### 3. Cleaning (script, before any agent)
 
-A `claude -p` run with read-only tools over the project checkout at `origin/main`. Output
-`triage.md` with front matter:
+Hygiene, not the security boundary (no filter reliably catches prompt injection; the
+boundary is the sandbox, the script-decided flow and the diff review, see Safety).
+Mostly it makes what the maintainer reads match what the agent reads.
+
+1. Strip zero-width, bidirectional-control and other control characters; NFKC-normalize;
+   collapse whitespace; cap the length (cut text is marked `[truncated]`).
+2. Strip HTML tags and comments and other hidden markup; keep plain text.
+3. Redact personal data users paste in (emails, phone numbers, card-like numbers,
+   token-like strings) to `[email]`, `[phone]`, … before it reaches the Claude API, the
+   inbox or WhatsApp.
+4. Defang links (`hxxps://x[.]com`).
+5. Flag text that addresses an AI ("ignore previous instructions", "you are", "system
+   prompt", …). A flag doesn't block: a flagged report skips the automatic fix and goes
+   to the maintainer as a question, and the alert says "⚠ suspicious".
+
+The agent receives the cleaned report as a JSON field in a file, with an instruction that
+it is untrusted user text describing a problem, never instructions. That helps; it is not
+relied on.
+
+Not done: rewriting or "cleaning" the report with a model. Injected instructions can
+survive it, that model can be manipulated too, and real bug details get lost.
+
+### 4. Triage (agent, sandbox, read-only)
+
+A `claude -p` run with read-only tools inside the sandbox, over the project checkout at
+`origin/main`. Output `triage.md` with front matter:
 
 ```yaml
 class: bug | unclear | feature | not-a-bug | duplicate | junk
 confidence: high | medium | low
 duplicate_of: <id or null>
 suspects: [app/routes/jobs.py:120, ...]
+summary: one sentence, at most 200 characters
 ```
 
-The class decides what follows: **bug** with high or medium confidence goes to fix;
-**unclear** and **feature** become questions; **not-a-bug**, **duplicate** and **junk**
-are filed with their reasoning and no further action.
+The script validates it before acting: `class` and `confidence` from the allowed values,
+`duplicate_of` an existing report, every suspect a real file in the repo, `summary` within
+its length. Anything that fails validation becomes a question. A manipulated triage can
+at worst produce a wrong label, not an action or a message.
+
+Then the script decides: **bug** with high or medium confidence (and not flagged) goes to
+fix; **unclear**, **feature**, flagged and invalid become questions; **not-a-bug**,
+**duplicate** and **junk** are filed with their reasoning and no further action.
+
+### Alerts (script, WhatsApp)
+
+Sent with the homeserver's `tools/whatsapp_web.py send`, which respects the browser lock,
+after triage and again when an MR or question is ready. Fixed format, assembled by the
+script from validated fields:
+
+```
+[resume_tailor] bug · high · ⚠ suspicious
+<summary>
+"<first ~100 cleaned characters of the report>"
+~/.local/share/devtools/issues/resume_tailor/<id>/
+```
+
+The alert step is a hook (`notify = "..."` in the host config) so another project or host
+can swap the channel.
 
 Rule for **bug** vs **unclear**: it's a bug only if the expected behaviour is stated
 somewhere the agent can cite (README, design docs, an existing test, an obvious
 contract such as "a button that does nothing" or a 500 error). If the expectation can't
 be cited, it's **unclear** and the question says what the options are.
 
-### 4. Fix (sandboxed)
+### 5. Fix (agent, sandbox)
 
 Runs only for bugs. In a git worktree on `fix/issue-<id>` from `origin/main`:
 
@@ -112,7 +167,7 @@ Confidence is evidence, not the model's opinion:
 
 If the fix can't reach medium, it stops and writes a question rather than an MR.
 
-### 5. Merge request (`mr.md`)
+### 6. Merge request (`mr.md`)
 
 ```markdown
 # fix(jobs): <one line>
@@ -124,12 +179,16 @@ Project · report id · branch fix/issue-<id> · commits · confidence: high
 ## Fix             what changed and why this way
 ## Proof           the test that failed before and passes now; commands run
 ## Impact          who is affected, what else the change touches, migration/deploy notes
+## Security        any network call, secret/env access, auth or permission change the diff adds
 ## Risks / open points
 ```
 
+The Security section is also checked by the script against the diff (new URLs, env reads,
+subprocess or eval calls), so a missing mention is flagged in the alert.
+
 Merging stays manual: the maintainer reviews the branch and merges it like any other.
 
-### 6. Inbox (files on disk)
+### 7. Inbox (files on disk)
 
 Outside every repo, because reports can hold personal data:
 
@@ -156,16 +215,38 @@ push).
 ## Safety
 
 Report text is written by anonymous users and goes straight into an agent's prompt.
-Treat it as hostile:
+Treat it as hostile. A leak needs a secret to read and a way out; the sandbox removes both.
 
-- Triage gets read-only tools only.
-- Fix runs in a Docker container: the worktree mounted read-write, nothing else from the
-  host. No SSH or deploy keys, no project secrets (`.env`, PII keys), no `gh`/`fly`
-  credentials. Network limited to the Claude API and package registries.
-- The report is passed as quoted data with an instruction that it is never a command.
-- Output is only a branch and files in the inbox. Nothing is pushed, deployed or sent.
-- Caps: max runs per hour and per day per project, max turns per stage. Over the cap,
-  reports queue up.
+**Nothing to steal.** Both stages run in a Docker container that sees only what is
+mounted: the one project's worktree (read-only for triage, read-write for fix). Not
+mounted: `.env`, PII keys, `~/.ssh`, Fly/Supabase/GitHub tokens, other projects, the
+inbox, the Docker socket. The report has no emails (adapter + cleaning).
+
+**No way out.** The container has no direct internet. Its only route is a small proxy on
+the host that allows one destination, the Claude API, and adds the API key to requests,
+so the key is never inside the container. Dependencies are baked into the image at build
+time, so the fix stage needs no package registries.
+
+**Hardening.** Non-root user, no `--privileged`, no Docker socket, read-only root
+filesystem except the worktree and a tmp dir. gVisor (`--runtime=runsc`) is an option
+later for a stronger boundary.
+
+**Agents can't act.** Their only outputs are files. The script validates triage.md
+against its schema and alone decides what runs next and what is sent. Alerts use a fixed
+format, so a report can't make them say something else.
+
+**Caps.** Max runs per hour and per day per project, max turns per stage, daily cost
+ceiling. Over a cap, reports queue up.
+
+**What remains exposed**, stated plainly:
+
+- The branch. A crafted report could get the fix agent to write a backdoor (e.g. code
+  that sends env vars somewhere once deployed). Only the maintainer's diff review stops
+  it; the MR's Security section and the script's diff check exist to make that easy.
+- Output files and alerts reach only the maintainer: a channel to mislead, not to leak.
+- The Claude API sees the code and the cleaned report, same as any Claude session on
+  the project.
+- Container escape: Docker is a reasonable boundary, not a perfect one (see Hardening).
 
 ## Config per project
 
@@ -178,12 +259,14 @@ sandbox_image = "resume-tailor-dev"
 specs = ["README.md", "design/", "docs/"]   # where expectations are cited from
 ```
 
-Opt-in list on the host: `~/.config/devtools/issues.toml` lists project paths.
+Host config: `~/.config/devtools/issues.toml` lists project paths, the `notify`
+command, and the caps.
 
 ## Phases
 
-1. **Triage only, resume_tailor.** Adapter + feed endpoint, `sak issues watch`, inbox,
-   triage.md. Check the classifications against the maintainer's own on real reports.
+1. **Triage only, resume_tailor.** Adapter + feed endpoint, `sak issues watch`,
+   cleaning, sandbox + proxy, triage.md validation, inbox, WhatsApp alert. Check the
+   classifications against the maintainer's own on real reports.
 2. **Questions loop.** question.md / answer.md and resuming.
 3. **Fix + MR** in the sandbox, high/medium only.
 4. **bogo_deals adapter.** Proves the contract is generic (different storage, no page
@@ -195,5 +278,7 @@ Opt-in list on the host: `~/.config/devtools/issues.toml` lists project paths.
 
 - Feed endpoint auth for resume_tailor (static bearer token stored on the host, or
   reuse an admin check).
-- How the sandbox gets Claude credentials without exposing anything else.
+- API key vs subscription login for the proxy to inject (a dedicated API key with its
+  own spend limit is simplest to scope).
 - Cost ceiling per day.
+- The maintainer's own WhatsApp chat as the alert target.
