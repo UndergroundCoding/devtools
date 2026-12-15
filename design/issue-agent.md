@@ -6,7 +6,7 @@ can't settle on evidence (unclear expectation, design decision, feature request)
 a question for the maintainer. Generic: a project opts in by providing one Makefile
 target; nothing else about the project is assumed.
 
-Status: phase 1 (triage) built 2026-12-14, not switched on yet. First project:
+Status: phases 1-2 (triage, answers) live on the homeserver since 2026-12-14. First project:
 resume_tailor. Second: bogo_deals. Code: `sak/issues/`, CLI `sak issues watch | list`.
 
 ## Decisions so far
@@ -380,9 +380,8 @@ path = "~/resume_tailor"      # a clone with an origin; optional: branch, name
    cleaning, sandbox + proxy, triage.md validation, inbox, WhatsApp alert. Check the
    classifications against the maintainer's own on real reports. **Built 2026-12-14**;
    end-to-end run against a local resume_tailor: one report, triaged by Sonnet in 32 s
-   for $0.12, routed to a question, alert delivered on WhatsApp. To switch on: merge
-   into ~/devtools, deploy resume_tailor's feed with the `ISSUE_FEED_TOKEN` secret,
-   enable the `devtools-issues` user timer.
+   for $0.12, routed to a question, alert delivered on WhatsApp. Switched on
+   2026-12-14: resume_tailor's feed deployed with `ISSUE_FEED_TOKEN`, timer enabled.
 2. **Questions loop.** question.md / answer.md and resuming. **Built 2026-12-14**
    (`sak issues answer`); "fix" waits for phase 3.
 3. **Fix + MR** in the sandbox, high/medium only.
