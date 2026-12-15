@@ -10,6 +10,7 @@ COMMANDS = {
     "ports": ("sak.review", "ports"),
     "setup": ("sak.setup", "main"),
     "session": ("sak.session", "main"),
+    "issues": ("sak.issues.watch", "main"),
 }
 USAGE = """usage: sak <command> [args]
 
@@ -20,6 +21,7 @@ USAGE = """usage: sak <command> [args]
   ports                            REVIEW_PORT of every project, flag clashes
   setup                            use the shared git hooks in this repo
   session note|dirty               Claude Code SessionStart / Stop hooks
+  issues watch|list                issue agent: one tick / the inbox index
 """
 
 

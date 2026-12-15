@@ -4,7 +4,8 @@ from sak import cli
 
 
 @pytest.mark.parametrize(
-    "cmd", ["commit-msg", "lint", "doctor", "urls", "ports", "setup", "session"]
+    "cmd",
+    ["commit-msg", "lint", "doctor", "urls", "ports", "setup", "session", "issues"],
 )
 def test_dispatch(cmd, monkeypatch):
     seen = []
