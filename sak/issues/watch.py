@@ -1,6 +1,7 @@
 """sak issues: the issue agent's script (design/issue-agent.md).
 
-`sak issues watch` runs one tick, from a timer every minute: for every project in
+`sak issues answer` records the maintainer's decision on a question; the next tick
+applies it. `sak issues watch` runs one tick, from a timer every minute: for every project in
 ~/.config/devtools/issues.toml it exports origin's default branch, runs the project's
 fetch adapter, cleans and saves new reports, triages each in the sandbox, routes it,
 alerts the maintainer and rewrites the inbox index. Agents only write answers; this
@@ -29,7 +30,11 @@ from sak.issues import clean, sandbox, triage
 ATTEMPTS = 3  # triage runs before a report is handed to the maintainer
 RECENT = 30  # earlier reports shown to triage, for duplicates
 STAGES = {"fix": "awaiting-fix", "question": "awaiting-answer", "filed": "filed"}
-USAGE = "usage: sak issues watch | list"
+# The maintainer's answer to a question: decision → (route, stage).
+DECISIONS = {"fix": ("fix", "awaiting-fix"), "close": ("filed", "closed")}
+USAGE = """usage: sak issues watch | list
+       sak issues answer <project> <report> fix|close "<what you expect / why>"
+"""
 
 
 def home() -> Path:
@@ -170,7 +175,9 @@ class Project:
         count = 0
         for d in self.items():
             status = _read(d / "status.json")
-            if status is None or status["stage"] == "triage-failed":
+            if status and status["stage"] == "awaiting-answer":
+                self.apply_answer(d, status)
+            elif status is None or status["stage"] == "triage-failed":
                 sandbox_ready()
                 self.triage(d, src, conf, status or {}, agent, notify)
                 count += 1
@@ -201,6 +208,27 @@ class Project:
                 d.mkdir()
                 _write(d / "report.json", report)
             cursor_file.write_text(raw["cursor"])
+
+    def apply_answer(self, d: Path, status: dict) -> None:
+        """The maintainer's answer.md, if any: its first line names the decision, the
+        rest is what they expect (the fix stage's spec)."""
+        path = d / "answer.md"
+        if not path.exists():
+            return
+        first = path.read_text().partition("\n")[0]
+        decision = first.removeprefix("decision:").strip()
+        if not first.startswith("decision:") or decision not in DECISIONS:
+            problem = (
+                "answer.md needs a first line 'decision: fix' or 'decision: close'"
+            )
+            if status.get("answer_problem") != problem:
+                self.error(f"{d.name}: {problem}")
+                _write(d / "status.json", status | {"answer_problem": problem})
+            return
+        route, stage = DECISIONS[decision]
+        status = {k: v for k, v in status.items() if k != "answer_problem"}
+        status |= {"route": route, "stage": stage, "decision": decision}
+        _write(d / "status.json", status | {"answered_at": _now()})
 
     def parse_line(self, line: str) -> dict | None:
         try:
@@ -331,7 +359,32 @@ def write_index() -> None:
     (home() / "INDEX.md").write_text("\n".join(lines) + "\n")
 
 
+def answer(project: str, report_id: str, decision: str, text: str) -> int:
+    """Write answer.md for a report waiting for the maintainer."""
+    d = home() / project / report_id
+    if safe_name(project) != project or safe_name(report_id) != report_id:
+        d = None
+    status = _read(d / "status.json") if d else None
+    if status is None:
+        print(f"no report {report_id} in {project}", file=sys.stderr)
+        return 1
+    if decision not in DECISIONS:
+        print(f"decision must be one of {', '.join(DECISIONS)}", file=sys.stderr)
+        return 1
+    if status["stage"] != "awaiting-answer":
+        print(
+            f"{report_id} is not waiting for an answer ({status['stage']})",
+            file=sys.stderr,
+        )
+        return 1
+    (d / "answer.md").write_text(f"decision: {decision}\n\n{text}\n")
+    print(f"recorded; the next tick applies it ({d / 'answer.md'})")
+    return 0
+
+
 def main(argv: list[str]) -> int:
+    if argv[:1] == ["answer"] and len(argv) == 5:
+        return answer(*argv[1:])
     if argv == ["watch"]:
         tick()
         return 0

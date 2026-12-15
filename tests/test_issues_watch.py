@@ -321,3 +321,73 @@ def test_main_runs_a_tick_and_lists(env, monkeypatch, capsys):
 def test_list_without_an_inbox_says_so(env, capsys):
     assert watch.main(["list"]) == 0
     assert "no reports yet" in capsys.readouterr().out
+
+
+UNCLEAR = GOOD.replace('"bug"', '"unclear"') + "\n---\n## Question\nA or B?"
+
+
+def asked(env):
+    """A report triaged as unclear, waiting for the maintainer."""
+    env.answers = [UNCLEAR]
+    env.add(**report(1))
+    env.tick()
+    return item(env)
+
+
+def test_answer_writes_the_decision_next_to_the_question(env):
+    d = asked(env)
+    assert watch.main(["answer", "myapp", "r1", "fix", "Keep the dialog open"]) == 0
+    assert (d / "answer.md").read_text() == "decision: fix\n\nKeep the dialog open\n"
+
+
+def test_a_fix_answer_sends_the_report_to_fixing_with_the_answer_as_spec(env):
+    d = asked(env)
+    watch.main(["answer", "myapp", "r1", "fix", "Keep the dialog open"])
+    env.tick()
+    status = json.loads((d / "status.json").read_text())
+    assert (status["route"], status["stage"]) == ("fix", "awaiting-fix")
+    assert status["decision"] == "fix"
+    assert status["answered_at"]
+    assert len(env.prompts) == 1
+    assert "awaiting-fix" in (env.home / "INDEX.md").read_text()
+
+
+def test_a_close_answer_files_the_report(env):
+    d = asked(env)
+    watch.main(["answer", "myapp", "r1", "close", "Works as designed"])
+    env.tick()
+    status = json.loads((d / "status.json").read_text())
+    assert (status["route"], status["stage"]) == ("filed", "closed")
+
+
+def test_a_hand_written_answer_without_a_decision_waits_and_is_logged(env):
+    d = asked(env)
+    (d / "answer.md").write_text("just fix it please")
+    env.tick()
+    status = json.loads((d / "status.json").read_text())
+    assert status["stage"] == "awaiting-answer"
+    assert "answer.md" in (env.home / "myapp" / "errors.log").read_text()
+    env.tick()  # logged once, not every minute
+    assert (env.home / "myapp" / "errors.log").read_text().count("answer.md") == 1
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["answer", "myapp", "nope", "fix", "x"],
+        ["answer", "myapp", "../myapp/r1", "fix", "x"],
+        ["answer", "myapp", "r1", "maybe", "x"],
+        ["answer", "myapp", "r1", "fix"],
+    ],
+)
+def test_answer_refuses_unknown_reports_and_decisions(env, argv, capsys):
+    asked(env)
+    assert watch.main(argv) in (1, 2)
+    assert not (item(env) / "answer.md").exists()
+
+
+def test_answer_only_applies_to_reports_waiting_for_one(env, capsys):
+    env.add(**report(1))
+    env.tick()  # a confident bug: awaiting-fix
+    assert watch.main(["answer", "myapp", "r1", "close", "x"]) == 1
+    assert "not waiting for an answer" in capsys.readouterr().err
