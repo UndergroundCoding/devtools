@@ -275,7 +275,8 @@ Two levels of detail:
    down (reading files vs running tests vs rewriting).
 
 The same wrapper should serve every project (resume_tailor already logs `operation` and
-`job_id` per call, a partial version of this). Library or store: to be chosen. It must
+`job_id` per call, a partial version of this). **Future work:** choosing the library or store (after phase 4). Until then each
+report's `log.jsonl` gets the envelope plus step name and call site. It must
 support nested traces with named steps, group-by-step cost views, recording calls made
 through the Claude CLI (not only SDK calls), and self-hosting on the homeserver.
 
@@ -312,4 +313,4 @@ command, and the caps.
 - Whether the proxy can inject a subscription token (the CLI may insist on having one;
   fallback: a revocable `claude setup-token` token inside the container, which can only
   reach the Claude API or the output files).
-- Usage logging library (see Usage).
+- Future work: usage tracing library (see Usage).
