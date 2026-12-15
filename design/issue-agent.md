@@ -6,7 +6,8 @@ can't settle on evidence (unclear expectation, design decision, feature request)
 a question for the maintainer. Generic: a project opts in by providing one Makefile
 target; nothing else about the project is assumed.
 
-Status: design, 2026-12-14. First project: resume_tailor. Second: bogo_deals.
+Status: phase 1 (triage) built 2026-12-14, not switched on yet. First project:
+resume_tailor. Second: bogo_deals. Code: `sak/issues/`, CLI `sak issues watch | list`.
 
 ## Decisions so far
 
@@ -59,20 +60,25 @@ contract is an adapter target:
 
 ```make
 issues-fetch: ## new issue reports as JSON lines, after the cursor AFTER
-	python tools/issues_fetch.py --after "$(AFTER)"
+	python3 -I tools/issues_fetch.py --after "$(AFTER)"
 ```
 
-It prints one normalized report per line, oldest first:
+`sak issues watch` runs it (the `fetch` command in `.devtools-issues.toml`) inside a
+`git archive` export of origin's branch, with the cursor in the environment variable
+`AFTER` (empty the first time). It prints one normalized report per line, oldest first:
 
 ```json
-{"id": "...", "created_at": "2026-12-14T10:00:00Z",
+{"id": "...", "cursor": "17", "created_at": "2026-12-14T10:00:00Z",
  "message": "text the user wrote", "title": null,
  "page": "/#/jobs/42", "app_version": "a5357ea", "user_agent": "...",
  "reporter": "opaque id, never an email",
  "context": {"console_errors": [], "failed_requests": [], "viewport": "390x844"}}
 ```
 
-Only `id`, `created_at` and `message` are required; the rest is used when present. The
+`id`, `cursor` (text; the watcher stores the last one and passes it back), `created_at`
+and `message` are required; `title`, `page`, `user_agent` and `reporter` are used when
+present, anything else is dropped. A line that isn't JSON or lacks a required field is
+skipped and logged in the project's `errors.log`. The
 adapter decrypts locally and drops personal data the agent doesn't need (no emails, no
 names). Richer context (console errors, failed requests, app version) is a later,
 optional upgrade to each project's form; triage works without it.
@@ -112,20 +118,28 @@ survive it, that model can be manipulated too, and real bug details get lost.
 
 ### 4. Triage (agent, sandbox, read-only)
 
-A `claude -p` run with read-only tools inside the sandbox, over the project checkout at
-`origin/main`. Output `triage.md` with front matter:
+A `claude -p` run with read-only tools (Read, Grep, Glob) inside the sandbox, over a
+`git archive` export of `origin/main` (tracked files only: no `.git`, no `.env`). Its
+answer, saved as `triage.md`, is a JSON header, a line with only `---`, then a markdown
+body (Why, and Question when it needs the maintainer):
 
-```yaml
-class: bug | unclear | feature | not-a-bug | duplicate | junk
-confidence: high | medium | low
-duplicate_of: <id or null>
-suspects: [app/routes/jobs.py:120, ...]
-summary: one sentence, at most 200 characters
+```
+{"class": "bug|unclear|feature|not-a-bug|duplicate|junk", "confidence": "high|medium|low",
+ "duplicate_of": null, "suspects": ["app/routes/jobs.py:120"], "summary": "one line, ≤200"}
+---
+## Why
+...
 ```
 
-The script validates it before acting: `class` and `confidence` from the allowed values,
-`duplicate_of` an existing report, every suspect a real file in the repo, `summary` within
-its length. Anything that fails validation becomes a question. A manipulated triage can
+The prompt lists the 30 most recent reports' ids and summaries, for duplicates. A run
+that fails (error, timeout) is retried on the next two ticks, then handed to the
+maintainer as a question.
+
+The script validates it before acting: exactly these keys, `class` and `confidence` from
+the allowed values, `duplicate_of` an existing report exactly when the class is duplicate,
+at most 20 suspects that are real files in the export (no `..`, no absolute paths),
+`summary` one line within its length, body at most 20,000 characters; hidden characters
+are stripped from what is kept. Anything that fails validation becomes a question. A manipulated triage can
 at worst produce a wrong label, not an action or a message.
 
 Then the script decides: **bug** with high or medium confidence (and not flagged) goes to
@@ -139,8 +153,8 @@ after triage and again when an MR or question is ready. Fixed format, assembled 
 script from validated fields:
 
 ```
-[resume_tailor] bug · high · ⚠ suspicious
-<summary>
+[resume_tailor] bug · high → fix ⚠ suspicious
+<summary, or "triage answer failed the checks">
 "<first ~100 cleaned characters of the report>"
 ~/.local/share/devtools/issues/resume_tailor/<id>/
 ```
@@ -235,8 +249,11 @@ Outside every repo, because reports can hold personal data:
 ~/.local/share/devtools/issues/
   <project>/
     cursor
+    errors.log        fetch failures and rejected adapter lines
+    .src/<sha>/       the current export of origin's branch
     <id>/
-      report.json
+      report.json     the cleaned report, with its flags
+      status.json     stage, route, class, confidence, summary, problems, attempts
       triage.md
       question.md     when it needs the maintainer
       answer.md       the maintainer writes this; the agent resumes from it
@@ -245,8 +262,8 @@ Outside every repo, because reports can hold personal data:
   INDEX.md            one line per open item, newest first, regenerated each run
 ```
 
-`sak issues` lists open items. `sak issues answer <project> <id>` opens `answer.md`
-in an editor. Writing `answer.md` is enough, and the next watch tick picks it up. An
+`sak issues list` prints INDEX.md. (Phase 2: `sak issues answer <project> <id>` opens
+`answer.md` in an editor.) Writing `answer.md` is enough, and the next watch tick picks it up. An
 answer can say "it's a bug, expected X" (goes to fix), "not a bug" (closed), or "build
 it" for a feature (goes to fix with the answer as the spec, still producing an MR, not a
 push).
@@ -261,21 +278,30 @@ mounted: the one project's worktree (read-only for triage, read-write for fix). 
 mounted: `.env`, PII keys, `~/.ssh`, Fly/Supabase/GitHub tokens, other projects, the
 inbox, the Docker socket. The report has no emails (adapter + cleaning).
 
-**No way out.** The container has no direct internet. Its only route is a small proxy on
-the host that allows one destination, the Claude API, and adds the API key to requests,
-so the key is never inside the container. Dependencies are baked into the image at build
+**No way out.** The agent container is on the Docker network `devtools-agents`, created
+`--internal`: no route to the internet or the LAN (checked 2026-12-14: example.com,
+api.anthropic.com and the host's LAN address are all unreachable from it). Its only peer
+is the proxy container (`sak/issues/proxy.py`), which also sits on
+`devtools-agents-egress`, a network nothing else joins (on Docker's default bridge, any
+other container on the host could use the credentials). The proxy forwards only `POST
+/v1/messages` and `count_tokens` to api.anthropic.com and replaces whatever auth the
+agent sends with the real token, read per request from `claude_token_file`. The agent
+runs Claude Code with a dummy `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_BASE_URL` set to
+the proxy; checked 2026-12-14 with the subscription login, its only request is
+`POST /v1/messages`. Dependencies are baked into the image at build
 time, so the fix stage needs no package registries.
 
-**Hardening.** Non-root user, no `--privileged`, no Docker socket, read-only root
-filesystem except the worktree and a tmp dir. gVisor (`--runtime=runsc`) is an option
+**Hardening.** Non-root user, `--cap-drop ALL`, `no-new-privileges`, no Docker socket,
+read-only root filesystem (tmpfs for /tmp and home), pids/memory/CPU limits; triage's
+tools are Read, Grep and Glob only (Bash, Edit, Write, web tools denied). gVisor (`--runtime=runsc`) is an option
 later for a stronger boundary.
 
 **Agents can't act.** Their only outputs are files. The script validates triage.md
 against its schema and alone decides what runs next and what is sent. Alerts use a fixed
 format, so a report can't make them say something else.
 
-**Caps.** Max runs per hour and per day per project, max turns per stage, daily cost
-ceiling. Over a cap, reports queue up.
+**Caps.** Max turns per run (40) and a 15-minute timeout; one tick at a time (a lock).
+No cost ceiling for now (decision above); per-hour/day run caps are still to build.
 
 **What remains exposed**, stated plainly:
 
@@ -325,23 +351,36 @@ through the Claude CLI (not only SDK calls), and self-hosting on the homeserver.
 
 ## Config per project
 
-`.devtools-issues.toml` in the project (committed):
+`.devtools-issues.toml` in the project (committed; read from origin's branch):
 
 ```toml
-fetch = "make issues-fetch"      # adapter
-test  = "make test-related"      # optional; default: agent picks the related tests
-sandbox_image = "resume-tailor-dev"
-specs = ["README.md", "design/", "docs/"]   # where expectations are cited from
+fetch = "make -s issues-fetch"              # adapter, run in the export with AFTER set
+specs = ["README.md", "CLAUDE.md", "design/"]  # where expectations are cited from
+model = "sonnet"                            # optional, the triage model
 ```
 
-Host config: `~/.config/devtools/issues.toml` lists project paths, the `notify`
-command, and the caps.
+Host config `~/.config/devtools/issues.toml` (on the homeserver it's mirrored in the
+homeserver repo):
+
+```toml
+notify = "command that sends its stdin to the maintainer"   # empty: print
+claude_token_file = "~/.claude/.credentials.json"           # or a setup-token file
+
+[[projects]]
+path = "~/resume_tailor"      # a clone with an origin; optional: branch, name
+```
+
+`SAK_ISSUES_CONFIG` and `SAK_ISSUES_HOME` override the config file and the inbox.
 
 ## Phases
 
 1. **Triage only, resume_tailor.** Adapter + feed endpoint, `sak issues watch`,
    cleaning, sandbox + proxy, triage.md validation, inbox, WhatsApp alert. Check the
-   classifications against the maintainer's own on real reports.
+   classifications against the maintainer's own on real reports. **Built 2026-12-14**;
+   end-to-end run against a local resume_tailor: one report, triaged by Sonnet in 32 s
+   for $0.12, routed to a question, alert delivered on WhatsApp. To switch on: merge
+   into ~/devtools, deploy resume_tailor's feed with the `ISSUE_FEED_TOKEN` secret,
+   enable the `devtools-issues` user timer.
 2. **Questions loop.** question.md / answer.md and resuming.
 3. **Fix + MR** in the sandbox, high/medium only.
 4. **bogo_deals adapter.** Proves the contract is generic (different storage, no page
@@ -351,9 +390,8 @@ command, and the caps.
 
 ## Open points
 
-- Feed endpoint auth for resume_tailor (static bearer token stored on the host, or
-  reuse an admin check).
-- Whether the proxy can inject a subscription token (the CLI may insist on having one;
-  fallback: a revocable `claude setup-token` token inside the container, which can only
-  reach the Claude API or the output files).
+- Credentials: the subscription login in `~/.claude/.credentials.json` works while
+  Claude Code on the host keeps it refreshed; a `claude setup-token` token in its own
+  file doesn't depend on that.
+- Per-hour/day run caps.
 - Future work: usage tracing library (see Usage).

@@ -10,6 +10,7 @@ Shared tooling for all projects, so nothing is copied between repos:
 | `bin/sak` | The shared CLI behind those targets (`sak help`) |
 | `.github/workflows/checks.yml` | Reusable CI: commit messages + lint |
 | `.github/workflows/release.yml` | Reusable CI: semantic-release → `vX.Y.Z` tag + GitHub Release |
+| `sak/issues/` | Issue agent: triages issue reports from project websites in a sandbox (`design/issue-agent.md`) |
 
 ## Using it in a project
 
