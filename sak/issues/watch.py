@@ -342,9 +342,9 @@ def alert(project: str, d: Path, report: dict, status: dict, body: str) -> str:
     parts.append(f"*What the user wrote* ({where})\n{quoted}")
     if route == "question":
         if problems:
-            parts.append("*Problems*\n" + "\n".join(f"- {p}" for p in problems))
+            parts.append("*Problems*\n" + "\n".join(f"• {p}" for p in problems))
         elif m := _QUESTION.search(body):
-            asks = clean.text(m[1], ALERT_QUESTION_MAX)
+            asks = _no_lists(clean.text(m[1], ALERT_QUESTION_MAX))
             parts.append(f"*Triage asks*\n{asks}")
         parts.append(
             f'*Answer*\n```sak issues answer {project} {d.name} fix "<what you '
@@ -355,10 +355,20 @@ def alert(project: str, d: Path, report: dict, status: dict, body: str) -> str:
     return "\n\n".join(parts)
 
 
+def _no_lists(text: str) -> str:
+    """WhatsApp Web's composer continues a "1. " or "- " list on every following line
+    the send tool types, doubling markers ("2. 2. "); "N)" and "•" start no list."""
+    text = re.sub(r"^(\d+)\. ", r"\1) ", text, flags=re.MULTILINE)
+    return re.sub(r"^[-*] ", "• ", text, flags=re.MULTILINE)
+
+
 def _when(created_at: str) -> str:
-    if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d.*", created_at):
-        return f"{created_at[:10]} {created_at[11:16]} UTC"
-    return created_at
+    """15 Dec 2026, 01:54 UTC: WhatsApp turns 2026-12-15 01:54 into a phone link."""
+    try:
+        when = datetime.fromisoformat(created_at)  # Python 3.11+ reads the Z
+    except ValueError:
+        return created_at
+    return when.strftime("%-d %b %Y, %H:%M UTC")
 
 
 def question(project: str, d: Path, report: dict, t: triage.Triage) -> str:

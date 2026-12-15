@@ -422,7 +422,7 @@ def alert_for(message="m", route="question", body="", **status):
 
 def test_the_alert_quotes_the_whole_report_line_by_line():
     alert = alert_for("first line\n\nsecond line " + "x" * 50)
-    assert "*What the user wrote* (#/jobs · 2026-12-15 01:54 UTC)" in alert
+    assert "*What the user wrote* (#/jobs · 15 Dec 2026, 01:54 UTC)" in alert
     assert "> first line\n>\n> second line " + "x" * 50 in alert
 
 
@@ -444,7 +444,7 @@ def test_the_question_comes_from_triage_and_is_capped():
 def test_a_question_without_a_question_section_explains_why():
     alert = alert_for(problems=["header is not JSON"], summary="", **{"class": ""})
     assert "*triage answer failed the checks*" in alert
-    assert "- header is not JSON" in alert
+    assert "• header is not JSON" in alert
 
 
 def test_filed_reports_say_so():
@@ -455,3 +455,11 @@ def test_filed_reports_say_so():
 
 def test_a_date_in_another_format_is_shown_as_given():
     assert watch._when("yesterday") == "yesterday"
+
+
+def test_list_lines_are_rewritten_so_whatsapp_does_not_number_them_again():
+    # WhatsApp Web's composer continues a "1. " list on every following line, so the
+    # send tool's own "2. " came out as "2. 2. "; "N)" and "•" don't start a list.
+    body = "## Question\nOptions:\n1. Keep it\n2. Toast\n- also this\n* and this"
+    alert = alert_for(body=body)
+    assert "Options:\n1) Keep it\n2) Toast\n• also this\n• and this" in alert
