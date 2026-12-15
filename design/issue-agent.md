@@ -262,11 +262,13 @@ Outside every repo, because reports can hold personal data:
   INDEX.md            one line per open item, newest first, regenerated each run
 ```
 
-`sak issues list` prints INDEX.md. (Phase 2: `sak issues answer <project> <id>` opens
-`answer.md` in an editor.) Writing `answer.md` is enough, and the next watch tick picks it up. An
-answer can say "it's a bug, expected X" (goes to fix), "not a bug" (closed), or "build
-it" for a feature (goes to fix with the answer as the spec, still producing an MR, not a
-push).
+`sak issues list` prints INDEX.md. `sak issues answer <project> <id> fix|close "<text>"`
+writes `answer.md` (first line `decision: fix` or `decision: close`, then the text);
+writing that file by hand works too. The next tick applies it, deterministically (no
+agent reads the answer): **fix** ("it's a bug, expected X", or "build it" for a feature)
+sends the report to the fix stage with the text as its spec, still producing an MR, not
+a push; **close** files it. An answer.md without a valid first line is logged once in
+errors.log and waits.
 
 ## Safety
 
@@ -381,7 +383,8 @@ path = "~/resume_tailor"      # a clone with an origin; optional: branch, name
    for $0.12, routed to a question, alert delivered on WhatsApp. To switch on: merge
    into ~/devtools, deploy resume_tailor's feed with the `ISSUE_FEED_TOKEN` secret,
    enable the `devtools-issues` user timer.
-2. **Questions loop.** question.md / answer.md and resuming.
+2. **Questions loop.** question.md / answer.md and resuming. **Built 2026-12-14**
+   (`sak issues answer`); "fix" waits for phase 3.
 3. **Fix + MR** in the sandbox, high/medium only.
 4. **bogo_deals adapter.** Proves the contract is generic (different storage, no page
    or version fields).
