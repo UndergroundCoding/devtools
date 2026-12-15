@@ -52,11 +52,17 @@ _FLAGS = [
 ]
 
 
+def visible(value: str) -> str:
+    """`value` with hidden characters removed and nothing else changed (for agent
+    output that keeps its layout, such as markdown)."""
+    s = unicodedata.normalize("NFKC", value.replace("\r\n", "\n"))
+    return "".join(c for c in s if c in _KEEP or unicodedata.category(c)[0] != "C")
+
+
 def text(value: str, limit: int = LIMITS["message"]) -> str:
     """`value` as plain, visible text: no hidden characters or markup, personal data
     redacted, links defanged, at most `limit` characters (cut text is marked)."""
-    s = unicodedata.normalize("NFKC", value.replace("\r\n", "\n"))
-    s = "".join(c for c in s if c in _KEEP or unicodedata.category(c)[0] != "C")
+    s = visible(value)
     s = _TAG.sub(" ", _COMMENT.sub(" ", s))
     s = _redact(s)
     s = _URL.sub(lambda m: f"hxx{m[1][3:]}://{m[2].replace('.', '[.]')}", s)
