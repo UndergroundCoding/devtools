@@ -293,22 +293,72 @@ class Project:
         _write(d / "status.json", status)
         if route == "question":
             (d / "question.md").write_text(question(self.name, d, report, t))
-        notify(alert(self.name, d, report, status, run.ok))
+        notify(alert(self.name, d, report, status, t.body))
 
 
-def _headline(status: dict, ran: bool) -> str:
+ALERT_REPORT_MAX = 1500  # characters of the report quoted in an alert
+ALERT_QUESTION_MAX = 800
+ROUTE_TEXT = {
+    "fix": "goes to the fix stage",
+    "question": "*needs your answer*",
+    "filed": "filed, nothing to do",
+}
+_QUESTION = re.compile(
+    r"^## Question[ \t]*\n(.*?)(?=^## |\Z)", re.MULTILINE | re.DOTALL
+)
+
+
+def alert(project: str, d: Path, report: dict, status: dict, body: str) -> str:
+    """The WhatsApp alert, in WhatsApp's markup: verdict, summary, the whole report
+    (up to ALERT_REPORT_MAX), triage's question and how to answer it."""
+    route, problems = status["route"], status["problems"]
+    if status["class"]:
+        verdict = f"*{status['class']}* ({status['confidence']} confidence)"
+    elif problems and problems[0].startswith("triage failed"):
+        verdict = "*triage failed*"
+    else:
+        verdict = "*triage answer failed the checks*"
+    verdict += f" → {ROUTE_TEXT[route]}"
+    if route == "filed":
+        why = status["class"]
+        if why == "duplicate":
+            why = f"duplicate of {status['duplicate_of']}"
+        verdict += f" ({why})"
+    parts = [f"🐞 *Issue report · {project}*\n{verdict}"]
+    if status["flags"]:
+        parts[0] += (
+            "\n⚠️ *Suspicious:* it addresses an AI (" + ", ".join(status["flags"]) + ")"
+        )
     if status["summary"]:
-        return status["summary"]
-    return "triage answer failed the checks" if ran else status["problems"][0]
+        parts.append(f"*Summary*\n{status['summary']}")
+    message = report["message"]
+    cut = len(message) > ALERT_REPORT_MAX
+    quoted = "\n".join(
+        f"> {line}" if line else ">" for line in message[:ALERT_REPORT_MAX].splitlines()
+    )
+    if cut:
+        quoted += "\n_(cut: full text in report.json)_"
+    where = f"{report['page'] or 'no page'} · {_when(report['created_at'])}"
+    parts.append(f"*What the user wrote* ({where})\n{quoted}")
+    if route == "question":
+        if problems:
+            parts.append("*Problems*\n" + "\n".join(f"- {p}" for p in problems))
+        elif m := _QUESTION.search(body):
+            asks = clean.text(m[1], ALERT_QUESTION_MAX)
+            parts.append(f"*Triage asks*\n{asks}")
+        parts.append(
+            f'*Answer*\n```sak issues answer {project} {d.name} fix "<what you '
+            f'expect>"```\nor *close* instead of *fix*. Details: {d}'
+        )
+    else:
+        parts.append(f"Details: {d}")
+    return "\n\n".join(parts)
 
 
-def alert(project: str, d: Path, report: dict, status: dict, ran: bool) -> str:
-    """The WhatsApp alert: fixed lines built from checked fields only."""
-    head = f"[{project}] {status['class'] or '?'} · {status['confidence'] or '?'}"
-    head += f" → {status['route']}" + (" ⚠ suspicious" if status["flags"] else "")
-    excerpt = " ".join(report["message"].split())
-    excerpt = excerpt if len(excerpt) <= 100 else excerpt[:100] + "…"
-    return f'{head}\n{_headline(status, ran)}\n"{excerpt}"\n{d}'
+def _when(created_at: str) -> str:
+    if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d.*", created_at):
+        return f"{created_at[:10]} {created_at[11:16]} UTC"
+    return created_at
 
 
 def question(project: str, d: Path, report: dict, t: triage.Triage) -> str:

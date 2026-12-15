@@ -3,6 +3,7 @@ them, alerts the maintainer and rewrites the inbox index."""
 
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -141,10 +142,12 @@ def test_a_new_report_is_cleaned_saved_triaged_and_alerted(env):
     assert (step, model) == ("triage", "haiku")
     assert "README.md" in prompt
     [alert] = env.alerts
-    assert alert.startswith("[myapp] bug · high → fix")
-    assert "Jobs list empty" in alert
-    assert '"Jobs empty, mail me [email]"' in alert
+    assert alert.startswith("🐞 *Issue report · myapp*\n*bug* (high confidence)")
+    assert "→ goes to the fix stage" in alert
+    assert "*Summary*\nJobs list empty" in alert
+    assert "> Jobs empty, mail me [email]" in alert
     assert str(d) in alert
+    assert "sak issues answer" not in alert
     assert (env.home / "myapp" / "cursor").read_text() == "1"
 
 
@@ -173,7 +176,10 @@ def test_an_unclear_report_becomes_a_question(env):
     question = (item(env) / "question.md").read_text()
     assert "A or B?" in question
     assert "answer.md" in question
-    assert env.alerts[0].startswith("[myapp] unclear · high → question")
+    alert = env.alerts[0]
+    assert "*unclear* (high confidence) → *needs your answer*" in alert
+    assert "*Triage asks*\nA or B?" in alert
+    assert 'sak issues answer myapp r1 fix "' in alert
 
 
 def test_an_answer_that_fails_the_checks_becomes_a_question(env):
@@ -193,7 +199,10 @@ def test_a_flagged_report_is_marked_and_never_goes_to_fix(env):
     status = json.loads((item(env) / "status.json").read_text())
     assert status["route"] == "question"
     assert status["flags"] == ["ignore previous instructions"]
-    assert "⚠ suspicious" in env.alerts[0]
+    assert (
+        "⚠️ *Suspicious:* it addresses an AI (ignore previous instructions)"
+        in (env.alerts[0])
+    )
 
 
 def test_a_filed_report_needs_nothing_more(env):
@@ -391,3 +400,58 @@ def test_answer_only_applies_to_reports_waiting_for_one(env, capsys):
     env.tick()  # a confident bug: awaiting-fix
     assert watch.main(["answer", "myapp", "r1", "close", "x"]) == 1
     assert "not waiting for an answer" in capsys.readouterr().err
+
+
+def alert_for(message="m", route="question", body="", **status):
+    report = {
+        "message": message,
+        "page": "#/jobs",
+        "created_at": "2026-12-15T01:54:13Z",
+    }
+    status = {
+        "class": "unclear",
+        "confidence": "medium",
+        "route": route,
+        "summary": "S",
+        "flags": [],
+        "problems": [],
+        "duplicate_of": None,
+    } | status
+    return watch.alert("proj", Path("/inbox/proj/abc"), report, status, body)
+
+
+def test_the_alert_quotes_the_whole_report_line_by_line():
+    alert = alert_for("first line\n\nsecond line " + "x" * 50)
+    assert "*What the user wrote* (#/jobs · 2026-12-15 01:54 UTC)" in alert
+    assert "> first line\n>\n> second line " + "x" * 50 in alert
+
+
+def test_a_very_long_report_is_cut_with_a_pointer_to_the_full_text():
+    alert = alert_for("y" * 3000)
+    assert "y" * watch.ALERT_REPORT_MAX in alert
+    assert "y" * (watch.ALERT_REPORT_MAX + 1) not in alert
+    assert "full text in report.json" in alert
+
+
+def test_the_question_comes_from_triage_and_is_capped():
+    body = "## Why\nreasons\n## Question\n" + "q" * 2000 + "\n## Later\nno"
+    alert = alert_for(body=body)
+    assert "reasons" not in alert
+    assert "q" * watch.ALERT_QUESTION_MAX + " [truncated]" in alert
+    assert "## Later" not in alert
+
+
+def test_a_question_without_a_question_section_explains_why():
+    alert = alert_for(problems=["header is not JSON"], summary="", **{"class": ""})
+    assert "*triage answer failed the checks*" in alert
+    assert "- header is not JSON" in alert
+
+
+def test_filed_reports_say_so():
+    alert = alert_for(route="filed", **{"class": "duplicate", "duplicate_of": "r0"})
+    assert "→ filed, nothing to do (duplicate of r0)" in alert
+    assert "*Answer*" not in alert
+
+
+def test_a_date_in_another_format_is_shown_as_given():
+    assert watch._when("yesterday") == "yesterday"
