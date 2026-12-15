@@ -253,11 +253,31 @@ ceiling. Over a cap, reports queue up.
 
 ## Usage
 
-Every agent call records the Claude CLI's JSON result (`--output-format json`): model(s),
-input/output/cache tokens, cost estimate, duration, turns, error, plus project, report
-id and stage. Same fields resume_tailor's `token_usage` table already stores. Written to
-`log.jsonl` per report now; which shared library/store to use for graphs and cost
-analysis across projects is still to be chosen.
+A per-call log can't say which step of the chain costs the most. Usage is recorded as a
+trace instead: each report is one trace, each stage (triage, fix, review) a named span
+inside it, and each model call a child of the span that made it. Every record carries:
+
+- **where:** project, pipeline (`issues`), step name, and the code location that made
+  the call (file:function:line, captured automatically by the wrapper);
+- **context:** trace id (the report), parent span, report id;
+- **what:** model, input/output/cache tokens, cost estimate, duration, turns, error.
+
+Then cost groups by any of those: per step, per call site, per model, per report.
+
+Two levels of detail:
+
+1. **Our code's calls.** One wrapper around every model call (the `claude -p`
+   subprocess) takes the step name and records the result envelope as a child of the
+   current span. No call bypasses it.
+2. **Inside an agent run.** One `claude -p` run is many API calls; the envelope only has
+   the total. Per-turn usage comes from `--output-format stream-json` events or Claude
+   Code's OpenTelemetry export, tagged with the stage, so a costly fix can be broken
+   down (reading files vs running tests vs rewriting).
+
+The same wrapper should serve every project (resume_tailor already logs `operation` and
+`job_id` per call, a partial version of this). Library or store: to be chosen. It must
+support nested traces with named steps, group-by-step cost views, recording calls made
+through the Claude CLI (not only SDK calls), and self-hosting on the homeserver.
 
 ## Config per project
 
