@@ -18,7 +18,8 @@ SUMMARY_MAX = 200
 SUSPECTS_MAX = 20
 BODY_MAX = 20000
 _SUSPECT = re.compile(r"[\w.-]+(?:/[\w.-]+)*(?::\d+(?:-\d+)?)?")
-_FENCE = re.compile(r"^```(?:json)?\s*\n(.*)\n```\s*$", re.DOTALL)
+_BEFORE = re.compile(r"[-\s]*(?:```(?:json)?\s*)?")
+_AFTER = re.compile(r"\s*(?:```\s*)?(?:---+[ \t]*(?:\n|$))?")
 
 
 @dataclass
@@ -32,25 +33,29 @@ class Triage:
     problems: list[str] = field(default_factory=list)
 
 
+def split(text: str) -> tuple[dict | None, str]:
+    """The JSON object an agent's answer starts with, and the text after it. Agents
+    often add a fence or an extra '---' line; what the header says is checked later."""
+    start = _BEFORE.match(text).end()
+    try:
+        header, end = json.JSONDecoder().raw_decode(text, start)
+    except json.JSONDecodeError:
+        return None, ""
+    if not isinstance(header, dict):
+        return None, ""
+    return header, text[_AFTER.match(text, end).end() :].strip()
+
+
 def parse(text: str, *, src: Path, known_ids: set[str]) -> Triage:
     """The agent's answer, checked against the schema. Anything wrong is listed in
     `problems`; an answer with problems is never acted on."""
     t = Triage()
-    head, sep, body = text.strip().partition("\n---\n")
-    if not sep:
-        t.problems.append("no '---' line between the JSON header and the body")
+    h, body = split(text)
+    if h is None:
+        t.problems.append("no JSON header at the start of the answer")
         return t
-    head = _FENCE.sub(r"\1", head.strip())
-    try:
-        h = json.loads(head)
-    except json.JSONDecodeError:
-        t.problems.append("header is not JSON")
-        return t
-    if not isinstance(h, dict):
-        t.problems.append("header is not a JSON object")
-        return t
-    if set(h) != KEYS:
-        t.problems.append(f"header keys must be exactly {sorted(KEYS)}")
+    if not KEYS <= set(h):  # one it made up is ignored
+        t.problems.append(f"the header needs the keys {sorted(KEYS)}")
         return t
     t.body = clean.visible(body)
     if len(t.body) > BODY_MAX:

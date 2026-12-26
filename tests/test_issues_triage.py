@@ -49,9 +49,9 @@ def test_a_json_fence_around_the_header_is_accepted(src):
 @pytest.mark.parametrize(
     ("text", "problem"),
     [
-        ("no separator at all", "no '---' line"),
-        ("{not json\n---\nb", "header is not JSON"),
-        ("[1]\n---\nb", "header is not a JSON object"),
+        ("no separator at all", "no JSON header"),
+        ("{not json\n---\nb", "no JSON header"),
+        ("[1]\n---\nb", "no JSON header"),
     ],
 )
 def test_a_malformed_answer_is_a_problem(src, text, problem):
@@ -78,7 +78,6 @@ def test_a_malformed_answer_is_a_problem(src, text, problem):
         ({"duplicate_of": "r9"}, "duplicate_of"),
         ({"class": "duplicate"}, "duplicate_of"),
         ({"duplicate_of": 3}, "duplicate_of"),
-        ({"extra": 1}, "keys"),
     ],
 )
 def test_every_field_is_checked(src, changes, problem):
@@ -146,3 +145,18 @@ def test_the_prompt_frames_the_report_as_untrusted_and_lists_context():
 
 def test_the_prompt_says_when_there_are_no_earlier_reports():
     assert "(none)" in triage.prompt(specs=[], recent=[])
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "{h}\n---\n## Why\nx",
+        "---\n{h}\n---\n## Why\nx",
+        "```json\n{h}\n```\n---\n## Why\nx",
+        "{h}\n## Why\nx",
+    ],
+)
+def test_small_slips_in_the_layout_are_forgiven(src, layout):
+    header = json.dumps(HEADER | {"made_up": 1})
+    t = parse(src, layout.replace("{h}", header))
+    assert t.problems == [] and t.body == "## Why\nx"
