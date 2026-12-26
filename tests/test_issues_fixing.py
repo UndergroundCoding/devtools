@@ -359,6 +359,30 @@ def test_a_refused_try_is_sent_back_once_then_becomes_a_question(env, bad, why):
     assert "fix/issue-r1" not in git(env.clone, "branch")
 
 
+def test_a_quick_command_runs_just_the_new_tests_without_the_fix(env):
+    """The whole suite runs once, with the fix; the agent is told to use the quick one."""
+    other = env.home.parent / "other"
+    subprocess.run(["git", "clone", "-q", env.origin, other], check=True)
+    conf = other / ".devtools-issues.toml"
+    quick = (
+        "for t in {files}; do echo quick $t; PYTHONPATH=. python3 -B $t || exit 1; done"
+    )
+    conf.write_text(conf.read_text() + f'quick = "{quick}"\n')
+    git(other, "commit", "-qam", "quick")
+    git(other, "push", "-q", "origin", "main")
+
+    def fix(work):
+        (work / "tests/test_old.py").unlink()  # a deleted test can't be run
+        return solve(work)
+
+    env.fixes = [fix]
+    assert ready(env)["evidence"] == fixing.REPRODUCED
+    before = (env.d / "tests-before.txt").read_text()
+    assert "quick tests/test_add.py" in before and "test_old" not in before
+    prompt = env.prompts[1][1]
+    assert "for t in FILES" in prompt and "Don't run the whole suite" in prompt
+
+
 def test_a_second_try_can_succeed(env):
     env.fixes = [breaks, solve]
     assert ready(env)["stage"] == "awaiting-approval"

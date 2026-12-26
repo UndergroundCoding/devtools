@@ -173,7 +173,7 @@ The script then does everything that counts itself (`fixing.py`, `tree.py`):
 1. Refuses new links, `.git` folders, special files and huge files.
 2. Copies the files over a temporary worktree of the project, formats them (`sak lint`).
 3. Runs the project's tests in a container without any network: with the fix they must
-   pass; with only the new tests they should fail.
+   pass; with only the new tests they should fail (just those files, with `quick`).
 4. Commits on the local branch `fix/issue-<id>` through the project's own hooks.
 
 A refused try is sent back to the agent once, then becomes a question.
@@ -337,6 +337,8 @@ model = "sonnet"                            # optional, the triage model
 [fix]                                       # without it, confirmed bugs wait
 test = "python3 -m pytest -q"               # must pass, run without network
 tests = ["tests/"]                          # where tests live
+quick = "python -m pytest -q --no-cov {files}"   # optional, for a slow suite: what the
+                                            # agent runs, and the run without the fix
 dockerfile = ".devtools-agent.Dockerfile"   # optional: ARG AGENT, FROM $AGENT, tools
 image_files = ["requirements.txt"]          # optional: files the Dockerfile copies
 model = "opus"                              # optional; also review_model

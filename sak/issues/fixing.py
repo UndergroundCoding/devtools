@@ -4,6 +4,7 @@ review the diff without seeing the report, and commits it on a local branch
 (design/issue-agent.md, Fix and Review)."""
 
 import re
+import shlex
 import shutil
 import tempfile
 from dataclasses import dataclass, field
@@ -76,6 +77,20 @@ def review_warnings(text: str) -> list[str]:
     return out
 
 
+def _how_to_test(options: dict) -> str:
+    if "quick" not in options:
+        return (
+            f"Run `{options['test']}` until it passes. It is run again after you, with "
+            "and without your fix."
+        )
+    quick = options["quick"].replace("{files}", "FILES")
+    return (
+        f"Run your new test and the tests of what you changed with `{quick}` until they "
+        f"pass. Don't run the whole suite (`{options['test']}`), it is slow: it runs "
+        "after you, and a failure there comes back to you."
+    )
+
+
 def fix(project, d: Path, src: Path, conf: dict, status: dict, agent, run_tests):
     """One fix, from the report's folder `d` to a committed branch or a question."""
     options = conf["fix"]
@@ -92,7 +107,7 @@ def fix(project, d: Path, src: Path, conf: dict, status: dict, agent, run_tests)
             run = agent(
                 PROMPT.format(
                     specs=", ".join(conf.get("specs", [])) or "README.md",
-                    test=options["test"],
+                    run_tests=_how_to_test(options),
                     tests=", ".join(options["tests"]),
                     feedback=AGAIN.format(refused) if refused else "",
                 ),
@@ -144,8 +159,12 @@ def _prove(project, d, src, work, options, status, header, body, image, run_test
         evidence = NOT_REPRODUCED
         test_files = [f for f in files if tree.is_test(f, tests)]
         if test_files and len(test_files) < len(files):
+            there = [shlex.quote(f) for f in test_files if (t / f).is_file()]
+            command = options["test"]
+            if "quick" in options and there:
+                command = options["quick"].replace("{files}", " ".join(there))
             with tree.copy(t, keep=test_files) as folder:
-                passed, before = run_tests(options["test"], src=folder, image=image)
+                passed, before = run_tests(command, src=folder, image=image)
             if not passed:
                 evidence = REPRODUCED
                 (d / "tests-before.txt").write_text(clean.visible(before) + "\n")
@@ -213,7 +232,7 @@ How the project is meant to behave: {specs}. Follow its conventions.
    it fail. If no test can show it, say why in your answer.
 2. Fix the cause with the smallest change that does it. Don't tidy up around it, don't
    change dependencies, build, CI or test settings, and don't weaken existing tests.
-3. Run `{test}` until it passes. It is run again after you, with and without your fix.
+3. {run_tests}
 4. Update the docs only where they'd be wrong now.
 
 Never loosen a check, a permission or what input is accepted just because the report
