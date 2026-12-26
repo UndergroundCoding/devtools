@@ -28,6 +28,22 @@ class FakeDocker:
         return [c for c in self.calls if " ".join(c).startswith(prefix)]
 
 
+class Hanging:
+    """A container that never ends; it has to be killed by name."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(cmd)
+        if cmd[1] == "run":
+            raise subprocess.TimeoutExpired(cmd, 1)
+
+    def killed_what_it_started(self):
+        start, kill = self.calls
+        return kill == ["docker", "kill", start[start.index("--name") + 1]]
+
+
 @pytest.fixture
 def token(tmp_path):
     path = tmp_path / "claude-token"
@@ -40,7 +56,10 @@ def test_ensure_creates_what_is_missing(token):
         fail=("docker network inspect", "docker image inspect", "docker inspect")
     )
     sandbox.ensure(token_file=token, run=docker)
-    assert docker.ran(f"docker network create --internal {sandbox.NETWORK}")
+    [network] = docker.ran("docker network create --internal")
+    assert network[-1] == sandbox.NETWORK
+    # without this the host's services answer on the network's gateway address
+    assert "com.docker.network.bridge.inhibit_ipv4=true" in network
     assert docker.ran(f"docker network create {sandbox.EGRESS}")
     [build] = docker.ran("docker build")
     assert build[build.index("-t") + 1] == sandbox.image()
@@ -175,12 +194,11 @@ def test_a_failed_run_is_not_ok(tmp_path, code, stdout, error):
 
 
 def test_a_run_that_times_out_is_not_ok(tmp_path):
-    def docker(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, 1)
-
+    docker = Hanging()
     run = sandbox.run_agent("P", src=tmp_path, inputs=tmp_path, step="s", run=docker)
     assert not run.ok
     assert "timed out" in run.error
+    assert docker.killed_what_it_started()
 
 
 def test_the_dockerfile_pins_the_claude_cli():
@@ -199,3 +217,51 @@ def test_a_caller_outside_devtools_is_named_as_is(tmp_path, monkeypatch):
     docker = FakeDocker(outputs={"docker run --rm": json.dumps(ENVELOPE)})
     run = outside.call(sandbox, tmp_path, docker)
     assert run.usage["call_site"] == f"{tmp_path / 'outside.py'}:2:call"
+
+
+def test_the_fix_agent_may_write_and_run_commands_in_its_own_copy(tmp_path):
+    cmd = sandbox.agent_command(
+        src=tmp_path, inputs=tmp_path, model="m", max_turns=9, write=True, image="img"
+    )
+    assert f"{tmp_path}:/work" in cmd and f"{tmp_path}:/input:ro" in cmd
+    assert "Bash" in cmd[cmd.index("--allowedTools") + 1]
+    assert "WebFetch" in cmd[cmd.index("--disallowedTools") + 1]
+    assert cmd[cmd.index("--network") + 1] == sandbox.NETWORK
+    assert cmd[cmd.index("claude") - 1] == "img"
+
+
+def test_tests_run_without_any_network(tmp_path):
+    docker = FakeDocker(outputs={"docker run --rm": "2 passed\n"})
+    ok, output = sandbox.run_tests("pytest", src=tmp_path, image="img", run=docker)
+    [cmd] = docker.calls
+    assert (ok, output) == (True, "2 passed")
+    assert cmd[cmd.index("--network") + 1] == "none"
+    assert cmd[-4:] == ["img", "sh", "-c", "pytest"]
+    failing = FakeDocker(fail=("docker run",))
+    assert not sandbox.run_tests("pytest", src=tmp_path, image="i", run=failing)[0]
+
+
+def test_tests_that_hang_are_killed(tmp_path):
+    docker = Hanging()
+    ok, output = sandbox.run_tests("pytest", src=tmp_path, image="img", run=docker)
+    assert not ok and "timed out" in output
+    assert docker.killed_what_it_started()
+
+
+def test_a_project_image_is_built_once_per_version_of_its_files(tmp_path):
+    (tmp_path / "D").write_text("FROM $AGENT")
+    (tmp_path / "req.txt").write_text("a")
+    conf = {"dockerfile": "D", "image_files": ["req.txt"]}
+    docker = FakeDocker(fail=("docker image inspect",))
+    tag = sandbox.project_image("App", tmp_path, conf, run=docker)
+    [build] = docker.ran("docker build")
+    assert tag in build and f"AGENT={sandbox.image()}" in build
+    there = FakeDocker()
+    assert sandbox.project_image("App", tmp_path, conf, run=there) == tag
+    assert not there.ran("docker build")
+    (tmp_path / "req.txt").write_text("b")
+    assert sandbox.project_image("App", tmp_path, conf, run=there) != tag
+
+
+def test_a_project_without_a_dockerfile_uses_the_agent_image(tmp_path):
+    assert sandbox.project_image("app", tmp_path, {}) == sandbox.image()

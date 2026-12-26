@@ -2,7 +2,7 @@
 credentials and no network except a proxy to the Claude API (design/issue-agent.md,
 Safety).
 
-    agent container ── devtools-agents (internal, no route out) ──► proxy container
+    agent container ── devtools-agents-sealed (no route out, nor to this host) ──► proxy container
     proxy container ── devtools-agents-egress (only the proxy) ──► api.anthropic.com
 """
 
@@ -11,6 +11,7 @@ import inspect
 import json
 import os
 import subprocess
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,7 +20,10 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 DOCKERFILE = HERE / "agent.Dockerfile"
 PROXY_CODE = HERE / "proxy.py"
-NETWORK = "devtools-agents"
+# Sealed: internal, and this host has no address on it. On a plain internal network the
+# host's services (SSH, every app here) answer on the bridge's gateway address.
+NETWORK = "devtools-agents-sealed"
+SUBNET = "10.213.77.0/24"  # fixed: Docker's own address pools can run out
 EGRESS = "devtools-agents-egress"
 PROXY = "devtools-agent-proxy"
 PROXY_PORT = 8080
@@ -27,6 +31,9 @@ PROXY_IMAGE = "python:3.13-slim"
 TIMEOUT = 900  # seconds for one agent run
 READ_ONLY_TOOLS = "Read,Grep,Glob"
 DENIED_TOOLS = "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task"
+WRITE_TOOLS = "Read,Grep,Glob,Edit,Write,Bash"
+WRITE_DENIED = "NotebookEdit,WebFetch,WebSearch,Task"
+TEST_OUTPUT = 6000  # characters of a test run kept, from its end
 
 
 def _sha(data: bytes) -> str:
@@ -38,10 +45,13 @@ def image() -> str:
     return f"devtools-agent:{_sha(DOCKERFILE.read_bytes())}"
 
 
+_agent_image = image  # for functions with an `image` parameter
+
+
 def proxy_label(token_file: Path) -> str:
     """Identifies the proxy's code and token path; a running proxy with another label
     is replaced."""
-    return _sha(PROXY_CODE.read_bytes() + str(token_file).encode())
+    return _sha(PROXY_CODE.read_bytes() + f"{token_file} {NETWORK}".encode())
 
 
 def ensure(*, token_file: Path, run=subprocess.run) -> None:
@@ -51,7 +61,14 @@ def ensure(*, token_file: Path, run=subprocess.run) -> None:
         return run(list(cmd), capture_output=True, text=True).returncode == 0
 
     if not ok("docker", "network", "inspect", NETWORK):
-        ok("docker", "network", "create", "--internal", NETWORK)
+        run(
+            [
+                "docker", "network", "create", "--internal", "--subnet", SUBNET,
+                "-o", "com.docker.network.bridge.inhibit_ipv4=true", NETWORK,
+            ],
+            check=True,
+            capture_output=True,
+        )  # fmt: skip
     if not ok("docker", "network", "inspect", EGRESS):
         ok("docker", "network", "create", EGRESS)
     if not ok("docker", "image", "inspect", image()):
@@ -85,28 +102,82 @@ def ensure(*, token_file: Path, run=subprocess.run) -> None:
     run(["docker", "network", "connect", NETWORK, PROXY], check=True)
 
 
-def agent_command(*, src: Path, inputs: Path, model: str, max_turns: int) -> list[str]:
-    """docker run for one read-only agent: the source tree and its inputs mounted
-    read-only, nothing else from the host, the internal network only."""
+def project_image(name: str, src: Path, conf: dict, run=subprocess.run) -> str:
+    """The image a project's fixes and tests run in: the agent image plus what its own
+    Dockerfile installs. Built from origin's branch, never from an agent's files."""
+    if "dockerfile" not in conf:
+        return image()
+    files = [conf["dockerfile"], *conf.get("image_files", [])]
+    key = _sha(image().encode() + b"".join((src / f).read_bytes() for f in files))
+    tag = f"devtools-agent-{name.lower()}:{key}"
+    found = run(["docker", "image", "inspect", tag], capture_output=True, text=True)
+    if found.returncode != 0:
+        run(
+            [
+                "docker", "build", "-q", "-t", tag, "--build-arg", f"AGENT={image()}",
+                "-f", str(src / conf["dockerfile"]), str(src),
+            ],
+            check=True,
+            capture_output=True,
+        )  # fmt: skip
+    return tag
+
+
+def run_tests(command: str, *, src: Path, image: str, run=subprocess.run):
+    """Run a project's tests on `src` with no network at all. Returns whether they
+    passed and the end of their output."""
+    name = f"devtools-test-{uuid.uuid4().hex[:12]}"
+    cmd = [
+        "docker", "run", "--rm", "--name", name, "--network", "none",
+        "--read-only", "--tmpfs", "/tmp",
+        "--tmpfs", "/home/node:uid=1000,gid=1000",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--pids-limit", "512", "--memory", "3g", "--cpus", "4",
+        "-v", f"{src}:/work", "-e", "HOME=/home/node",
+        "-e", "PYTHONDONTWRITEBYTECODE=1",
+        image, "sh", "-c", command,
+    ]  # fmt: skip
+    try:
+        done = run(cmd, capture_output=True, text=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        run(["docker", "kill", name], capture_output=True)
+        return False, f"timed out after {TIMEOUT}s"
+    return done.returncode == 0, (done.stdout + done.stderr).strip()[-TEST_OUTPUT:]
+
+
+def agent_command(
+    *,
+    src: Path,
+    inputs: Path,
+    model: str,
+    max_turns: int,
+    name: str = "devtools-agent",
+    write: bool = False,
+    image: str = "",
+) -> list[str]:
+    """docker run for one agent: the source tree and its inputs, nothing else from the
+    host, the sealed network only. `write` is for the fix agent: it may change its own
+    copy of the source and run commands in the container."""
     return [
-        "docker", "run", "--rm", "-i",
+        "docker", "run", "--rm", "-i", "--name", name,
         "--network", NETWORK,
         "--read-only", "--tmpfs", "/tmp",
         "--tmpfs", "/home/node:uid=1000,gid=1000",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--pids-limit", "256", "--memory", "2g", "--cpus", "2",
-        "-v", f"{src}:/work:ro",
+        "-v", f"{src}:/work" + ("" if write else ":ro"),
         "-v", f"{inputs}:/input:ro",
         "-e", "HOME=/home/node",
         "-e", "CLAUDE_CODE_OAUTH_TOKEN=sandbox",
         "-e", f"ANTHROPIC_BASE_URL=http://{PROXY}:{PROXY_PORT}",
         "-e", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
         "-e", "DISABLE_AUTOUPDATER=1",
-        image(),
+        "-e", "PYTHONDONTWRITEBYTECODE=1",
+        image or _agent_image(),
         "claude", "-p", "--output-format", "json",
         "--model", model, "--max-turns", str(max_turns),
-        "--allowedTools", READ_ONLY_TOOLS,
-        "--disallowedTools", DENIED_TOOLS,
+        "--allowedTools", WRITE_TOOLS if write else READ_ONLY_TOOLS,
+        "--disallowedTools", WRITE_DENIED if write else DENIED_TOOLS,
     ]  # fmt: skip
 
 
@@ -126,6 +197,8 @@ def run_agent(
     step: str,
     model: str = "sonnet",
     max_turns: int = 40,
+    write: bool = False,
+    image: str = "",
     run=subprocess.run,
 ) -> Run:
     """Run one agent in the sandbox. Returns its answer and a usage record that names
@@ -136,10 +209,20 @@ def run_agent(
     except ValueError:  # a caller outside devtools, e.g. python -c
         where = Path(caller.filename)
     call_site = f"{where}:{caller.lineno}:{caller.function}"
-    cmd = agent_command(src=src, inputs=inputs, model=model, max_turns=max_turns)
+    name = f"devtools-agent-{uuid.uuid4().hex[:12]}"
+    cmd = agent_command(
+        src=src,
+        inputs=inputs,
+        model=model,
+        max_turns=max_turns,
+        name=name,
+        write=write,
+        image=image,
+    )
     try:
         done = run(cmd, input=prompt, capture_output=True, text=True, timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
+        run(["docker", "kill", name], capture_output=True)  # it outlives its client
         return Run(
             False,
             error=f"timed out after {TIMEOUT}s",
