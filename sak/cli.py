@@ -21,7 +21,7 @@ USAGE = """usage: sak <command> [args]
   ports                            REVIEW_PORT of every project, flag clashes
   setup                            use the shared git hooks in this repo
   session note|dirty               Claude Code SessionStart / Stop hooks
-  issues watch|list                issue agent: one tick / the inbox index
+  issues watch|list|serve          issue agent: one tick / the inbox index / its pages
 """
 
 

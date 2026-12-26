@@ -3,7 +3,6 @@ them, alerts the maintainer and rewrites the inbox index."""
 
 import json
 import subprocess
-from pathlib import Path
 
 import pytest
 
@@ -142,10 +141,10 @@ def test_a_new_report_is_cleaned_saved_triaged_and_alerted(env):
     assert (step, model) == ("triage", "haiku")
     assert "README.md" in prompt
     [alert] = env.alerts
-    assert alert.startswith("🐞 *Issue report · myapp*\n*bug* (high confidence)")
-    assert "→ goes to the fix stage" in alert
-    assert "*Summary*\nJobs list empty" in alert
-    assert "> Jobs empty, mail me [email]" in alert
+    assert alert.startswith("🔧 Fixing a reported bug · myapp\nJobs list empty\n")
+    assert "Triage: bug, high confidence" in alert
+    assert "Jobs empty, mail me [email]" in alert
+    assert alert.quiet
     assert str(d) in alert
     assert "sak issues answer" not in alert
     assert (env.home / "myapp" / "cursor").read_text() == "1"
@@ -177,9 +176,9 @@ def test_an_unclear_report_becomes_a_question(env):
     assert "A or B?" in question
     assert "answer.md" in question
     alert = env.alerts[0]
-    assert "*unclear* (high confidence) → *needs your answer*" in alert
-    assert "*Triage asks*\nA or B?" in alert
-    assert 'sak issues answer myapp r1 fix "' in alert
+    assert alert.startswith("❓ Report needs your answer · myapp")
+    assert "Triage: unclear, high confidence\n\nA or B?" in alert
+    assert not alert.quiet
 
 
 def test_an_answer_that_fails_the_checks_becomes_a_question(env):
@@ -190,7 +189,7 @@ def test_an_answer_that_fails_the_checks_becomes_a_question(env):
     assert status["route"] == "question"
     assert status["problems"]
     assert "failed the checks" in (item(env) / "question.md").read_text()
-    assert "triage answer failed the checks" in env.alerts[0]
+    assert "• no JSON header" in env.alerts[0]
 
 
 def test_a_flagged_report_is_marked_and_never_goes_to_fix(env):
@@ -199,10 +198,7 @@ def test_a_flagged_report_is_marked_and_never_goes_to_fix(env):
     status = json.loads((item(env) / "status.json").read_text())
     assert status["route"] == "question"
     assert status["flags"] == ["ignore previous instructions"]
-    assert (
-        "⚠️ *Suspicious:* it addresses an AI (ignore previous instructions)"
-        in (env.alerts[0])
-    )
+    assert "⚠️ It addresses an AI (ignore previous instructions)" in (env.alerts[0])
 
 
 def test_a_filed_report_needs_nothing_more(env):
@@ -297,22 +293,6 @@ def test_a_second_watch_while_one_runs_does_nothing(env):
         assert got
         assert env.tick() == 0
         assert env.prompts == []
-
-
-def test_notify_sends_the_alert_to_the_configured_command(tmp_path):
-    out = tmp_path / "sent"
-    watch.notify_command(f"tee {out}")("hello\nthere")
-    assert out.read_text() == "hello\nthere"
-
-
-def test_a_failing_notify_is_reported_not_raised(tmp_path, capsys):
-    watch.notify_command("false")("x")
-    assert "notify failed" in capsys.readouterr().err
-
-
-def test_without_a_notify_command_alerts_are_printed(capsys):
-    watch.notify_command("")("hello")
-    assert "hello" in capsys.readouterr().out
 
 
 def test_main_runs_a_tick_and_lists(env, monkeypatch, capsys):
@@ -417,20 +397,19 @@ def alert_for(message="m", route="question", body="", **status):
         "problems": [],
         "duplicate_of": None,
     } | status
-    return watch.alert("proj", Path("/inbox/proj/abc"), report, status, body)
+    return watch.alert("proj", report, status, body)
 
 
-def test_the_alert_quotes_the_whole_report_line_by_line():
-    alert = alert_for("first line\n\nsecond line " + "x" * 50)
-    assert "*What the user wrote* (#/jobs · 15 Dec 2026, 01:54 UTC)" in alert
-    assert "> first line\n>\n> second line " + "x" * 50 in alert
+def test_the_alert_has_the_whole_report():
+    alert = alert_for("first line\n\nsecond line")
+    assert "What the user wrote (#/jobs, 15 Dec 2026, 01:54 UTC):" in alert
+    assert alert.endswith("first line\n\nsecond line")
 
 
-def test_a_very_long_report_is_cut_with_a_pointer_to_the_full_text():
+def test_a_very_long_report_is_cut():
     alert = alert_for("y" * 3000)
-    assert "y" * watch.ALERT_REPORT_MAX in alert
+    assert alert.endswith("y" * watch.ALERT_REPORT_MAX + "… (cut)")
     assert "y" * (watch.ALERT_REPORT_MAX + 1) not in alert
-    assert "full text in report.json" in alert
 
 
 def test_the_question_comes_from_triage_and_is_capped():
@@ -443,23 +422,54 @@ def test_the_question_comes_from_triage_and_is_capped():
 
 def test_a_question_without_a_question_section_explains_why():
     alert = alert_for(problems=["header is not JSON"], summary="", **{"class": ""})
-    assert "*triage answer failed the checks*" in alert
     assert "• header is not JSON" in alert
 
 
 def test_filed_reports_say_so():
     alert = alert_for(route="filed", **{"class": "duplicate", "duplicate_of": "r0"})
-    assert "→ filed, nothing to do (duplicate of r0)" in alert
-    assert "*Answer*" not in alert
+    assert alert.startswith("🗂 Report filed, nothing to do")
+    assert "duplicate, medium confidence (of r0)" in alert
 
 
 def test_a_date_in_another_format_is_shown_as_given():
     assert watch._when("yesterday") == "yesterday"
 
 
-def test_list_lines_are_rewritten_so_whatsapp_does_not_number_them_again():
-    # WhatsApp Web's composer continues a "1. " list on every following line, so the
-    # send tool's own "2. " came out as "2. 2. "; "N)" and "•" don't start a list.
-    body = "## Question\nOptions:\n1. Keep it\n2. Toast\n- also this\n* and this"
-    alert = alert_for(body=body)
-    assert "Options:\n1) Keep it\n2) Toast\n• also this\n• and this" in alert
+def test_one_projects_trouble_is_logged_once_and_leaves_the_others_be(env, tmp_path):
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    git(broken, "init", "-q")
+    config = env.config.read_text()
+    env.config.write_text(
+        config.replace("[[projects]]", f'[[projects]]\npath = "{broken}"\n[[projects]]')
+    )
+    env.add(**report(1))
+    env.tick()
+    env.tick()
+    assert len(env.prompts) == 1
+    log = (env.home / "broken" / "errors.log").read_text()
+    assert log.count("CalledProcessError") == 1
+
+
+def test_a_flood_of_reports_waits_for_tomorrow(env):
+    env.config.write_text("runs_per_day = 1\n" + env.config.read_text())
+    now = watch._now()
+    env.add(**report(1))
+    env.add(**report(2))
+    real = env.agent
+
+    def agent(*args, **kwargs):
+        run = real(*args, **kwargs)
+        run.usage["ts"] = now
+        return run
+
+    watch.tick(agent=agent, notify=env.alerts.append, ensure=lambda **k: None)
+    assert len(env.prompts) == 1
+
+
+def test_main_serves_the_pages(env, monkeypatch):
+    env.config.write_text(env.config.read_text() + '[web]\nurl = "u"\nport = 1\n')
+    calls = []
+    monkeypatch.setattr(watch.web, "serve", lambda *a: calls.append(a))
+    assert watch.main(["serve"]) == 0
+    assert calls == [({"url": "u", "port": 1}, env.home, watch.answer)]

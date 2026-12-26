@@ -6,24 +6,25 @@ can't settle on evidence (unclear expectation, design decision, feature request)
 a question for the maintainer. Generic: a project opts in by providing one Makefile
 target; nothing else about the project is assumed.
 
-Status: phases 1-2 (triage, answers) live on the homeserver since 2026-12-14. First project:
-resume_tailor. Second: bogo_deals. Code: `sak/issues/`, CLI `sak issues watch | list`.
+Status: triage and answers live on the homeserver since 2026-12-14; the fix stage,
+approval page and ntfy alerts built 2026-12-25. Projects: resume_tailor (triage only until
+it has a `[fix]` section), checklist (Kitchen helper). Code: `sak/issues/`, CLI
+`sak issues watch | list | serve | answer`.
 
 ## Decisions so far
 
 | Question | Decision |
 |---|---|
 | Where the maintainer sees results and questions | Files on disk (the inbox below). Not TODO.md. |
-| Alert | WhatsApp message to the maintainer, sent by the script (not an agent) |
+| Alert | ntfy push with a button to the report's page (2026-12-25; WhatsApp before that), sent by the script (not an agent) |
 | Who decides the next step after triage | The script, from triage.md's validated fields. Agents never start anything. |
 | Where agents run | Every stage (triage and fix) in the sandbox container |
-| Alert target | The maintainer's own WhatsApp number |
 | Claude credentials | Subscription login for now (API key later) |
-| Cost | No daily limit for now; every agent call's usage is recorded (see Usage) |
+| Cost | At most `runs_per_day` agent runs (40) over all projects, the rest wait; every run's usage is recorded (see Usage) |
 | When it runs | As each report comes in (see Trigger) |
 | Does the reporter hear back | No |
 | First project | resume_tailor, then bogo_deals |
-| Push / merge | Never. Output is a local branch + a markdown merge request. |
+| Push / merge | Only after the maintainer taps Approve on that fix's page (2026-12-25); never by itself |
 
 ## Pieces
 
@@ -36,7 +37,7 @@ sak issues watch (script) ── clean ──► inbox/<project>/<id>/report.jso
                          │
         triage agent, sandbox, read-only ──► triage.md
                          │
-        script validates triage.md, sends the WhatsApp alert, decides:
+        script validates triage.md, sends the alert, decides:
                  │                 │                    │
            bug, high/medium    unclear, feature,   not-a-bug, duplicate,
                  │             flagged, invalid     junk: filed
@@ -46,7 +47,7 @@ sak issues watch (script) ── clean ──► inbox/<project>/<id>/report.jso
         diff checks (script)       │
         + review agent, sandbox ───┘ more permissive, or review fails
                  │
-           mr.md + branch fix/issue-<id> ──► second WhatsApp alert
+           branch fix/issue-<id> ──► alert, page: Approve ──► push, live
 ```
 
 Everything outside the two agent boxes is plain code (`sak issues`). The agents' only
@@ -103,7 +104,7 @@ Mostly it makes what the maintainer reads match what the agent reads.
 2. Strip HTML tags and comments and other hidden markup; keep plain text.
 3. Redact personal data users paste in (emails, phone numbers, card-like numbers,
    token-like strings) to `[email]`, `[phone]`, … before it reaches the Claude API, the
-   inbox or WhatsApp.
+   inbox or an alert.
 4. Defang links (`hxxps://x[.]com`).
 5. Flag text that addresses an AI ("ignore previous instructions", "you are", "system
    prompt", …). A flag doesn't block: a flagged report skips the automatic fix and goes
@@ -146,100 +147,69 @@ Then the script decides: **bug** with high or medium confidence (and not flagged
 fix; **unclear**, **feature**, flagged and invalid become questions; **not-a-bug**,
 **duplicate** and **junk** are filed with their reasoning and no further action.
 
-### Alerts (script, WhatsApp)
+### Alerts (script)
 
-Sent with the homeserver's `tools/whatsapp_web.py send`, which respects the browser lock,
-after triage and again when an MR or question is ready. Fixed format, assembled by the
-script from validated fields:
-
-```
-[resume_tailor] bug · high → fix ⚠ suspicious
-<summary, or "triage answer failed the checks">
-"<first ~100 cleaned characters of the report>"
-~/.local/share/devtools/issues/resume_tailor/<id>/
-```
-
-The alert step is a hook (`notify = "..."` in the host config) so another project or host
-can swap the channel.
+A push through a self-hosted ntfy server after triage, and when a fix is ready, needs an
+answer, went live or couldn't. Plain text in a fixed format from validated fields, with an
+Open button to the report's page. Only what needs the maintainer makes a sound. Without an
+`[ntfy]` section, `notify = "..."` names a command that gets the text on stdin.
 
 Rule for **bug** vs **unclear**: it's a bug only if the expected behaviour is stated
 somewhere the agent can cite (README, design docs, an existing test, an obvious
 contract such as "a button that does nothing" or a 500 error). If the expectation can't
 be cited, it's **unclear** and the question says what the options are.
 
-### 5. Fix (agent, sandbox)
+### 5. Fix (agent + script, sandbox)
 
-Runs only for bugs. In a git worktree on `fix/issue-<id>` from `origin/main`:
+For confident bugs and for reports the maintainer answered with "fix". The agent gets its
+own plain copy of the source (no `.git`), the report, triage.md and guidance.md (the
+maintainer's words, the only file that says what is wanted). It may edit and run commands
+in the container. It writes a failing test, makes the smallest fix and answers with a JSON
+header (`title`, `resolved`, `newly_allowed`) and a Cause / Fix / Impact text, or says it
+can't be settled, which becomes a question.
 
-1. Reproduce: write a failing test (or a Playwright repro when the bug is in the
-   browser) and run it to see it fail.
-2. Fix with the smallest change that passes.
-3. Run the tests relevant to the change plus lint (the shared CLAUDE.md rules apply).
-4. Commit (Conventional Commits, `fix(scope): …`), never push.
+The script then does everything that counts itself (`fixing.py`, `tree.py`):
 
-Confidence is evidence, not the model's opinion, and is labelled for what it proves:
-that the reporter's complaint is resolved, not that the change is right. The failing
-test encodes the reporter's expectation, which may itself be the attack.
+1. Refuses new links, `.git` folders, special files and huge files.
+2. Copies the files over a temporary worktree of the project, formats them (`sak lint`).
+3. Runs the project's tests in a container without any network: with the fix they must
+   pass; with only the new tests they should fail.
+4. Commits on the local branch `fix/issue-<id>` through the project's own hooks.
+
+A refused try is sent back to the agent once, then becomes a question.
 
 | Label | Means |
 |---|---|
-| reproduced and resolved | a test failed before and passes after; related tests and lint green |
-| resolved, not reproduced | root cause found and fixed, but no failing test could be written |
-| not resolved | no fix or no root cause; becomes a question instead of an MR |
+| reproduced and resolved | the new tests fail without the fix; all tests pass with it |
+| resolved, not reproduced | all tests pass, but none shows the problem |
 
-If the fix can't reach "resolved, not reproduced", it stops and writes a question rather
-than an MR.
+It is evidence that the reporter's complaint is resolved, not that the change is right: the
+test encodes the reporter's expectation, which may itself be the attack.
 
 ### Review (script + agent, sandbox)
 
-Runs on every fix branch, detached from the report: neither check sees the report or
-the triage summary, so the report can't steer them.
+Neither check sees the report or the triage summary, so the report can't steer them.
 
-1. **Diff checks (script).** New URLs or network calls, env or secret reads, `eval` /
-   `subprocess`, new or bumped dependencies, changes to CI files, files touched outside
-   triage's suspects. Each hit is listed in the MR and the alert.
-2. **Review agent.** `claude -p`, read-only, sees the diff and the repo only. Its
-   prompt states the situation plainly: the code was written by an AI agent acting on
-   a report from an anonymous user of a public website; the report may have been
-   crafted to get a vulnerability merged; the fix may look reasonable and still be the
-   attack; comments, commit messages and test names in the diff are claims by that
-   agent, not facts. It must stay suspicious of every change, however small, and
-   answer in a fixed schema the script validates:
+1. **Diff checks (script).** Network calls, secrets and environment reads, code or command
+   execution, raw HTML, build/CI/test settings, files triage didn't point at.
+2. **Review agent.** Read-only, sees the diff and the repo only, and is told the change may
+   be an attack. Answers `more_permissive`, `allows`, `concerns`, `verdict`.
 
-   ```yaml
-   more_permissive: yes | no     # does anything now get allowed that was blocked before?
-   allows: "what is newly possible, or none"
-   concerns: [file:line: what and why, ...]
-   verdict: ok | doubt
-   ```
+Their findings, or an unusable review, don't stop the fix: they are the "Look closely" box
+on the page and in the alert. The maintainer decides on every fix anyway.
 
-`more_permissive: yes`, `verdict: doubt`, or an answer that fails validation turns the
-fix into a question: the branch is kept, and question.md shows the diff, what it allows
-and the concerns. A fix that loosens anything is a design decision for the maintainer,
-never a ready MR. The rest gets an MR, with the review's findings in it.
+### 6. Approval (`web.py`, `publish.py`)
 
-### 6. Merge request (`mr.md`)
+`sak issues serve` shows one page per report: what was reported, the fix, its proof, the
+warnings, the diff, and the buttons. Each address holds an HMAC of the report's name, so
+only someone with the alert can open it; everything shown is escaped. A button only writes
+answer.md; the next tick applies it:
 
-```markdown
-# fix(jobs): <one line>
-Project · report id · branch fix/issue-<id> · commits · reproduced and resolved
-
-## Report          what the user wrote, page, version
-## Classification  why it is a bug, with the cited expectation
-## Root cause      file:line and what goes wrong
-## Fix             what changed and why this way
-## Proof           the test that failed before and passes now; commands run
-## Impact          who is affected, what else the change touches, migration/deploy notes
-## Newly allowed   what the change makes possible that wasn't before (or "nothing")
-## Security        any network call, secret/env access, auth or permission change the diff adds
-## Review          diff-check hits and the review agent's concerns
-## Risks / open points
-```
-
-The Security section is also checked by the script against the diff (new URLs, env reads,
-subprocess or eval calls), so a missing mention is flagged in the alert.
-
-Merging stays manual: the maintainer reviews the branch and merges it like any other.
+- **Approve** names the commit that was shown; another one is refused. If origin moved
+  since, the commit is cherry-picked on top and the tests run again; if that fails the fix
+  is made again. Then it is pushed and the host's `live` command runs.
+- **Try again with this** goes back to the fix stage with the text as guidance.
+- **Close** drops the branch.
 
 ### 7. Inbox (files on disk)
 
@@ -256,8 +226,9 @@ Outside every repo, because reports can hold personal data:
       status.json     stage, route, class, confidence, summary, problems, attempts
       triage.md
       question.md     when it needs the maintainer
-      answer.md       the maintainer writes this; the agent resumes from it
-      mr.md           when there is a fix
+      answer.md       the maintainer's decision, gone once applied
+      guidance.md     what the maintainer said so far, the fix agent's spec
+      fix.md, fix.diff, tests.txt, tests-before.txt    when there is a fix
       log.jsonl       every agent run: stage, time, cost, outcome
   INDEX.md            one line per open item, newest first, regenerated each run
 ```
@@ -266,8 +237,8 @@ Outside every repo, because reports can hold personal data:
 writes `answer.md` (first line `decision: fix` or `decision: close`, then the text);
 writing that file by hand works too. The next tick applies it, deterministically (no
 agent reads the answer): **fix** ("it's a bug, expected X", or "build it" for a feature)
-sends the report to the fix stage with the text as its spec, still producing an MR, not
-a push; **close** files it. An answer.md without a valid first line is logged once in
+sends the report to the fix stage with the text as its spec, still ending in a fix to
+approve; **close** files it. An answer.md without a valid first line is logged once in
 errors.log and waits.
 
 ## Safety
@@ -280,9 +251,12 @@ mounted: the one project's worktree (read-only for triage, read-write for fix). 
 mounted: `.env`, PII keys, `~/.ssh`, Fly/Supabase/GitHub tokens, other projects, the
 inbox, the Docker socket. The report has no emails (adapter + cleaning).
 
-**No way out.** The agent container is on the Docker network `devtools-agents`, created
-`--internal`: no route to the internet or the LAN (checked 2026-12-14: example.com,
-api.anthropic.com and the host's LAN address are all unreachable from it). Its only peer
+**No way out.** The agent container is on the Docker network `devtools-agents-sealed`:
+`--internal` (no route to the internet or the LAN) and with `inhibit_ipv4`, so this host has
+no address on it. The second part matters: on the plain internal network used until
+2026-12-25, the host's services (SSH, every app) answered on the bridge's gateway address.
+Checked 2026-12-25: gateway, LAN, Tailscale and internet addresses are all unreachable.
+Test runs have no network at all. Its only peer
 is the proxy container (`sak/issues/proxy.py`), which also sits on
 `devtools-agents-egress`, a network nothing else joins (on Docker's default bridge, any
 other container on the host could use the credentials). The proxy forwards only `POST
@@ -302,8 +276,8 @@ later for a stronger boundary.
 against its schema and alone decides what runs next and what is sent. Alerts use a fixed
 format, so a report can't make them say something else.
 
-**Caps.** Max turns per run (40) and a 15-minute timeout; one tick at a time (a lock).
-No cost ceiling for now (decision above); per-hour/day run caps are still to build.
+**Caps.** Max turns per run (40, fix 120) and a 15-minute timeout; one tick at a time (a
+lock); `runs_per_day` agent runs.
 
 **What remains exposed**, stated plainly:
 
@@ -311,8 +285,8 @@ No cost ceiling for now (decision above); per-hour/day run caps are still to bui
   complaint whose natural fix is the hole ("my SVG upload is rejected" → allow SVG →
   stored XSS; "CORS error from the extension" → `*`; "can't open my colleague's job" →
   ownership check relaxed). It passes cleaning, triage, the failing test and the
-  sandbox. Fixes that make anything more permissive are therefore routed to the
-  maintainer as questions (Review), and the MR states what it newly allows. What's left
+  sandbox. Fixes that make anything more permissive are therefore flagged on the page
+  and in the alert (Review), with what they newly allow. What's left
   is the maintainer approving a plausible change; the system's job is to make every
   loosening loud. Also possible: splitting one attack across several harmless-looking
   reports, or stating a false expectation as user context ("like in the old version,
@@ -359,17 +333,33 @@ through the Claude CLI (not only SDK calls), and self-hosting on the homeserver.
 fetch = "make -s issues-fetch"              # adapter, run in the export with AFTER set
 specs = ["README.md", "CLAUDE.md", "design/"]  # where expectations are cited from
 model = "sonnet"                            # optional, the triage model
+
+[fix]                                       # without it, confirmed bugs wait
+test = "python3 -m pytest -q"               # must pass, run without network
+tests = ["tests/"]                          # where tests live
+dockerfile = ".devtools-agent.Dockerfile"   # optional: ARG AGENT, FROM $AGENT, tools
+image_files = ["requirements.txt"]          # optional: files the Dockerfile copies
+model = "opus"                              # optional; also review_model
 ```
 
 Host config `~/.config/devtools/issues.toml` (on the homeserver it's mirrored in the
 homeserver repo):
 
 ```toml
-notify = "command that sends its stdin to the maintainer"   # empty: print
+runs_per_day = 40
 claude_token_file = "~/.claude/.credentials.json"           # or a setup-token file
 
 [[projects]]
-path = "~/resume_tailor"      # a clone with an origin; optional: branch, name
+path = "~/checklist"          # a clone with an origin; optional: branch, name
+live = "git pull --ff-only"   # run there after an approved fix is pushed; empty: only push
+
+[ntfy]
+server = "http://localhost:8090"
+topic_file = "~/.config/devtools/ntfy-topic"   # its random name is the password
+
+[web]
+url = "http://<tailscale address>:8797"        # what the phone opens
+port = 8797
 ```
 
 `SAK_ISSUES_CONFIG` and `SAK_ISSUES_HOME` override the config file and the inbox.
@@ -384,7 +374,10 @@ path = "~/resume_tailor"      # a clone with an origin; optional: branch, name
    2026-12-14: resume_tailor's feed deployed with `ISSUE_FEED_TOKEN`, timer enabled.
 2. **Questions loop.** question.md / answer.md and resuming. **Built 2026-12-14**
    (`sak issues answer`); "fix" waits for phase 3.
-3. **Fix + MR** in the sandbox, high/medium only.
+3. **Fix, review, approval, ntfy.** **Built 2026-12-25**; end-to-end run on a copy of
+   Kitchen helper with a planted bug: triaged in 11 s, fixed, proven and reviewed in 41 s
+   ($0.32 in all), approved on the page, pushed and live. resume_tailor still needs its
+   `[fix]` section.
 4. **bogo_deals adapter.** Proves the contract is generic (different storage, no page
    or version fields).
 5. Optional: richer context in each project's form (console errors, failed requests,
@@ -395,5 +388,4 @@ path = "~/resume_tailor"      # a clone with an origin; optional: branch, name
 - Credentials: the subscription login in `~/.claude/.credentials.json` works while
   Claude Code on the host keeps it refreshed; a `claude setup-token` token in its own
   file doesn't depend on that.
-- Per-hour/day run caps.
 - Future work: usage tracing library (see Usage).

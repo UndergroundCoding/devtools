@@ -22,17 +22,20 @@ import sys
 import tarfile
 import tempfile
 import tomllib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from sak.issues import clean, sandbox, triage
+from sak.issues import alerts, clean, fixing, publish, sandbox, tree, triage, web
 
 ATTEMPTS = 3  # triage runs before a report is handed to the maintainer
 RECENT = 30  # earlier reports shown to triage, for duplicates
 STAGES = {"fix": "awaiting-fix", "question": "awaiting-answer", "filed": "filed"}
-# The maintainer's answer to a question: decision → (route, stage).
+# The maintainer's answer: decision → (route, stage). "approve" is for a finished fix.
 DECISIONS = {"fix": ("fix", "awaiting-fix"), "close": ("filed", "closed")}
-USAGE = """usage: sak issues watch | list
+WAITING = ("awaiting-answer", "awaiting-approval")
+RUNS_PER_DAY = 40  # agent runs over all projects, so a flood of reports can't use up
+# the subscription; the rest wait
+USAGE = """usage: sak issues watch | list | serve
        sak issues answer <project> <report> fix|close "<what you expect / why>"
 """
 
@@ -62,35 +65,28 @@ def locked():
         yield True
 
 
-def notify_command(command: str):
-    """The alert sender: the configured command gets the alert on stdin."""
-
-    def send(text: str) -> None:
-        if not command:
-            print(text)
-            return
-        done = subprocess.run(
-            command,
-            shell=True,
-            input=text,
-            text=True,
-            capture_output=True,
-            timeout=120,
-            check=False,
-        )
-        if done.returncode != 0:
-            print(f"notify failed: {done.stderr.strip()[-300:]}", file=sys.stderr)
-
-    return send
+def runs_today() -> int:
+    """Agent runs in the last 24 hours, from every report's log."""
+    since = (datetime.now(UTC) - timedelta(days=1)).isoformat(timespec="seconds")
+    lines = (
+        x for p in home().glob("*/*/log.jsonl") for x in p.read_text().splitlines()
+    )
+    return sum(json.loads(x).get("ts", "") > since for x in lines)
 
 
-def tick(*, agent=sandbox.run_agent, notify=None, ensure=sandbox.ensure) -> int:
-    """One pass over every project. Returns how many reports were triaged."""
+def tick(
+    *,
+    agent=sandbox.run_agent,
+    notify=None,
+    ensure=sandbox.ensure,
+    run_tests=sandbox.run_tests,
+) -> int:
+    """One pass over every project. Returns how many reports were worked on."""
     with locked() as got:
         if not got:
             return 0
         config = load_config()
-        notify = notify or notify_command(config.get("notify", ""))
+        notify = notify or alerts.sender(config)
         token = config.get("claude_token_file", "~/.config/devtools/claude-token")
         ready = []
 
@@ -102,7 +98,15 @@ def tick(*, agent=sandbox.run_agent, notify=None, ensure=sandbox.ensure) -> int:
         count = 0
         for entry in config.get("projects", []):
             project = Project(entry)
-            count += project.tick(agent, notify, sandbox_ready)
+            project.web = config.get("web", {})
+            project.budget = config.get("runs_per_day", RUNS_PER_DAY)
+            try:
+                count += project.tick(agent, notify, sandbox_ready, run_tests)
+            except (OSError, KeyError, ValueError, subprocess.SubprocessError) as e:
+                # one project's trouble (offline, a broken config) leaves the others be
+                said = getattr(e, "stderr", None) or ""
+                said = said.decode() if isinstance(said, bytes) else said
+                project.error(f"{type(e).__name__}: {e} {said.strip()[-500:]}".strip())
         write_index()
         return count
 
@@ -132,12 +136,18 @@ class Project:
         self.path = Path(entry["path"]).expanduser()
         self.branch = entry.get("branch", "main")
         self.name = entry.get("name", self.path.name)
+        self.live = entry.get("live", "")  # the host's command that deploys the branch
+        self.web: dict = {}
+        self.budget = RUNS_PER_DAY
         self.dir = home() / self.name
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def error(self, text: str) -> None:
-        with (self.dir / "errors.log").open("a") as f:
-            f.write(f"{_now()} {text}\n")
+        log = self.dir / "errors.log"
+        last = log.read_text() if log.exists() else ""
+        if not last.endswith(f" {text}\n"):  # the same trouble every minute: once
+            with log.open("a") as f:
+                f.write(f"{_now()} {text}\n")
 
     def items(self) -> list[Path]:
         dirs = [p for p in self.dir.iterdir() if p.is_dir() and p.name[0] != "."]
@@ -168,20 +178,112 @@ class Project:
                 shutil.rmtree(old)
         return dest
 
-    def tick(self, agent, notify, sandbox_ready) -> int:
+    def log(self, d: Path, usage: dict) -> None:
+        with (d / "log.jsonl").open("a") as f:
+            f.write(json.dumps(usage | {"project": self.name, "report": d.name}))
+            f.write("\n")
+
+    def link(self, d: Path) -> str:
+        return web.link(self.web["url"], home(), self.name, d.name) if self.web else ""
+
+    def tick(self, agent, notify, sandbox_ready, run_tests) -> int:
         src = self.source()
         conf = tomllib.loads((src / ".devtools-issues.toml").read_text())
         self.fetch(src, conf["fetch"])
         count = 0
-        for d in self.items():
+        for d in self.items():  # what the maintainer decided comes first
             status = _read(d / "status.json")
-            if status and status["stage"] == "awaiting-answer":
+            if status and status["stage"] in WAITING:
                 self.apply_answer(d, status)
-            elif status is None or status["stage"] == "triage-failed":
+        for d in self.items():
+            status = _read(d / "status.json") or {}
+            stage = status.get("stage")
+            if stage == "approved":
+                self.publish(d, src, conf, status, notify, run_tests)
+                src = self.source()
+            elif stage in (None, "triage-failed") and runs_today() < self.budget:
                 sandbox_ready()
-                self.triage(d, src, conf, status or {}, agent, notify)
-                count += 1
+                self.triage(d, src, conf, status, agent, notify)
+            elif (
+                stage == "awaiting-fix" and "fix" in conf and runs_today() < self.budget
+            ):
+                sandbox_ready()
+                self.fix(d, src, conf, status, agent, notify, run_tests)
+            else:
+                continue
+            count += 1
         return count
+
+    def fix(self, d, src, conf, status, agent, notify, run_tests) -> None:
+        done = fixing.fix(self, d, src, conf, status, agent, run_tests)
+        report = _read(d / "report.json")
+        tries = status.get("fix_attempts", 0) + 1
+        if done.error and tries < ATTEMPTS:
+            _write(d / "status.json", status | {"fix_attempts": tries})
+            return
+        status = {k: v for k, v in status.items() if k != "fix_attempts"}
+        if done.commit:
+            (d / "fix.md").write_text(done.body + "\n")
+            fields = ("commit", "branch", "base", "title", "evidence")
+            fields += ("newly_allowed", "warnings", "files")
+            status |= {k: getattr(done, k) for k in fields}
+            status |= {"stage": "awaiting-approval", "fixed_at": _now()}
+            _write(d / "status.json", status)
+            careful = "\n\n⚠️ Look closely:\n" if done.warnings else ""
+            careful += "\n".join(f"• {w}" for w in done.warnings[:5])
+            self.tell(
+                notify,
+                d,
+                f"✅ Fix ready · {self.name}\n{done.title}\n"
+                f"{done.evidence[0].upper()}{done.evidence[1:]}.{careful}\n\n"
+                f"Report: {_short(report['message'])}",
+            )
+            return
+        why = done.question or f"The fix agent failed {ATTEMPTS} times: {done.error}"
+        (d / "question.md").write_text(clean.visible(why) + "\n")
+        status |= {"stage": "awaiting-answer", "route": "question", "asked": "fix"}
+        _write(d / "status.json", status)
+        self.tell(
+            notify,
+            d,
+            f"❓ No fix yet, needs you · {self.name}\n{status['summary']}\n\n"
+            f"{clean.text(why, ALERT_QUESTION_MAX)}",
+        )
+
+    def publish(self, d, src, conf, status, notify, run_tests) -> None:
+        """An approved fix: pushed, then put live."""
+        title = status["title"]
+        try:
+            pushed = publish.publish(self, src, conf, status, run_tests)
+        except publish.Redo as e:
+            with (d / "guidance.md").open("a") as f:
+                f.write("The maintainer approved this fix, but it must be redone.\n")
+            _write(d / "status.json", status | {"stage": "awaiting-fix"})
+            self.tell(notify, d, f"🔁 Redoing the fix · {self.name}\n{title}\n\n{e}")
+            return
+        except publish.Failed as e:
+            _write(d / "status.json", status | {"stage": "awaiting-approval"})
+            self.tell(notify, d, f"❌ Not published · {self.name}\n{title}\n\n{e}")
+            return
+        status |= {"stage": "pushed", "pushed": pushed, "pushed_at": _now()}
+        _write(d / "status.json", status)
+        tree.git(self.path, "branch", "-D", status["branch"], check=False)
+        if not self.live:
+            self.tell(
+                notify, d, f"✅ Pushed, not deployed · {self.name}\n{title}", quiet=True
+            )
+            return
+        if problem := publish.go_live(self):
+            text = f"❌ Pushed, but not live · {self.name}\n{title}\n\n{problem}"
+            self.tell(notify, d, text)
+            return
+        _write(d / "status.json", status | {"stage": "live"})
+        self.tell(notify, d, f"🚀 Live · {self.name}\n{title}", quiet=True)
+
+    def tell(self, notify, d: Path, text: str, *, quiet: bool = False) -> None:
+        link = self.link(d)
+        where = "" if link else f"\n\nDetails: {d}"
+        notify(alerts.Alert(text + where, link=link, quiet=quiet))
 
     def fetch(self, src: Path, command: str) -> None:
         cursor_file = self.dir / "cursor"
@@ -211,24 +313,36 @@ class Project:
 
     def apply_answer(self, d: Path, status: dict) -> None:
         """The maintainer's answer.md, if any: its first line names the decision, the
-        rest is what they expect (the fix stage's spec)."""
+        rest is what they expect, kept in guidance.md as the fix agent's spec."""
         path = d / "answer.md"
         if not path.exists():
             return
-        first = path.read_text().partition("\n")[0]
-        decision = first.removeprefix("decision:").strip()
-        if not first.startswith("decision:") or decision not in DECISIONS:
+        first, _, text = path.read_text().partition("\n")
+        decision, _, commit = first.removeprefix("decision:").strip().partition(" ")
+        approving = status["stage"] == "awaiting-approval" and decision == "approve"
+        if approving and commit == status["commit"]:
+            route, stage = "fix", "approved"
+        elif first.startswith("decision:") and decision in DECISIONS:
+            route, stage = DECISIONS[decision]
+        else:
             problem = (
                 "answer.md needs a first line 'decision: fix' or 'decision: close'"
             )
+            if approving:
+                problem = "answer.md approves another version of the fix"
             if status.get("answer_problem") != problem:
                 self.error(f"{d.name}: {problem}")
                 _write(d / "status.json", status | {"answer_problem": problem})
             return
-        route, stage = DECISIONS[decision]
         status = {k: v for k, v in status.items() if k != "answer_problem"}
         status |= {"route": route, "stage": stage, "decision": decision}
+        if text.strip():
+            with (d / "guidance.md").open("a") as f:
+                f.write(text.strip() + "\n\n")
+        if stage == "closed" and status.get("branch"):
+            tree.git(self.path, "branch", "-D", status["branch"], check=False)
         _write(d / "status.json", status | {"answered_at": _now()})
+        path.unlink()
 
     def parse_line(self, line: str) -> dict | None:
         try:
@@ -263,9 +377,7 @@ class Project:
                 step="triage",
                 model=conf.get("model", "sonnet"),
             )
-        with (d / "log.jsonl").open("a") as f:
-            f.write(json.dumps(run.usage | {"project": self.name, "report": d.name}))
-            f.write("\n")
+        self.log(d, run.usage)
         attempts = status.get("attempts", 0) + 1
         if not run.ok and attempts < ATTEMPTS:
             _write(d / "status.json", {"stage": "triage-failed", "attempts": attempts})
@@ -293,77 +405,52 @@ class Project:
         _write(d / "status.json", status)
         if route == "question":
             (d / "question.md").write_text(question(self.name, d, report, t))
-        notify(alert(self.name, d, report, status, t.body))
+        text = alert(self.name, report, status, t.body)
+        self.tell(notify, d, text, quiet=route != "question")
 
 
 ALERT_REPORT_MAX = 1500  # characters of the report quoted in an alert
 ALERT_QUESTION_MAX = 800
-ROUTE_TEXT = {
-    "fix": "goes to the fix stage",
-    "question": "*needs your answer*",
-    "filed": "filed, nothing to do",
+TITLES = {
+    "fix": "🔧 Fixing a reported bug",
+    "question": "❓ Report needs your answer",
+    "filed": "🗂 Report filed, nothing to do",
 }
 _QUESTION = re.compile(
     r"^## Question[ \t]*\n(.*?)(?=^## |\Z)", re.MULTILINE | re.DOTALL
 )
 
 
-def alert(project: str, d: Path, report: dict, status: dict, body: str) -> str:
-    """The WhatsApp alert, in WhatsApp's markup: verdict, summary, the whole report
-    (up to ALERT_REPORT_MAX), triage's question and how to answer it."""
+def _short(message: str) -> str:
+    return message if len(message) <= 300 else message[:300] + "…"
+
+
+def alert(project: str, report: dict, status: dict, body: str) -> str:
+    """The alert after triage, in plain text: a title line, the verdict, what triage
+    asks and the report (up to ALERT_REPORT_MAX)."""
     route, problems = status["route"], status["problems"]
-    if status["class"]:
-        verdict = f"*{status['class']}* ({status['confidence']} confidence)"
-    elif problems and problems[0].startswith("triage failed"):
-        verdict = "*triage failed*"
-    else:
-        verdict = "*triage answer failed the checks*"
-    verdict += f" → {ROUTE_TEXT[route]}"
-    if route == "filed":
-        why = status["class"]
-        if why == "duplicate":
-            why = f"duplicate of {status['duplicate_of']}"
-        verdict += f" ({why})"
-    parts = [f"🐞 *Issue report · {project}*\n{verdict}"]
-    if status["flags"]:
-        parts[0] += (
-            "\n⚠️ *Suspicious:* it addresses an AI (" + ", ".join(status["flags"]) + ")"
-        )
+    lines = [f"{TITLES[route]} · {project}"]
     if status["summary"]:
-        parts.append(f"*Summary*\n{status['summary']}")
-    message = report["message"]
-    cut = len(message) > ALERT_REPORT_MAX
-    quoted = "\n".join(
-        f"> {line}" if line else ">" for line in message[:ALERT_REPORT_MAX].splitlines()
-    )
-    if cut:
-        quoted += "\n_(cut: full text in report.json)_"
-    where = f"{report['page'] or 'no page'} · {_when(report['created_at'])}"
-    parts.append(f"*What the user wrote* ({where})\n{quoted}")
-    if route == "question":
-        if problems:
-            parts.append("*Problems*\n" + "\n".join(f"• {p}" for p in problems))
-        elif m := _QUESTION.search(body):
-            asks = _no_lists(clean.text(m[1], ALERT_QUESTION_MAX))
-            parts.append(f"*Triage asks*\n{asks}")
-        parts.append(
-            f'*Answer*\n```sak issues answer {project} {d.name} fix "<what you '
-            f'expect>"```\nor *close* instead of *fix*. Details: {d}'
-        )
+        lines.append(status["summary"])
+    if problems:
+        lines += ["", *(f"• {p}" for p in problems)]
     else:
-        parts.append(f"Details: {d}")
-    return "\n\n".join(parts)
-
-
-def _no_lists(text: str) -> str:
-    """WhatsApp Web's composer continues a "1. " or "- " list on every following line
-    the send tool types, doubling markers ("2. 2. "); "N)" and "•" start no list."""
-    text = re.sub(r"^(\d+)\. ", r"\1) ", text, flags=re.MULTILINE)
-    return re.sub(r"^[-*] ", "• ", text, flags=re.MULTILINE)
+        verdict = f"Triage: {status['class']}, {status['confidence']} confidence"
+        if status["duplicate_of"]:
+            verdict += f" (of {status['duplicate_of']})"
+        lines.append(verdict)
+    if status["flags"]:
+        lines.append(f"⚠️ It addresses an AI ({', '.join(status['flags'])})")
+    if route == "question" and (m := _QUESTION.search(body)):
+        lines += ["", clean.text(m[1], ALERT_QUESTION_MAX)]
+    message = report["message"]
+    if len(message) > ALERT_REPORT_MAX:
+        message = message[:ALERT_REPORT_MAX] + "… (cut)"
+    where = f"{report['page'] or 'no page'}, {_when(report['created_at'])}"
+    return "\n".join([*lines, "", f"What the user wrote ({where}):", message])
 
 
 def _when(created_at: str) -> str:
-    """15 Dec 2026, 01:54 UTC: WhatsApp turns 2026-12-15 01:54 into a phone link."""
     try:
         when = datetime.fromisoformat(created_at)  # Python 3.11+ reads the Z
     except ValueError:
@@ -387,9 +474,8 @@ def question(project: str, d: Path, report: dict, t: triage.Triage) -> str:
         f"{report['page'] or '-'}\n\n## Report\n\n{quoted}\n\n"
         f"## Why it needs you\n\n" + "\n".join(why) + "\n\n"
         f"## Triage\n\n{t.body or '(no answer)'}\n\n---\n"
-        "Write your answer in answer.md next to this file: what the expected "
-        "behaviour is (then it's a bug to fix), that it's not a bug, or, for a "
-        "feature, whether to build it.\n"
+        f"Answer on the report's page, or with: sak issues answer {project} {d.name} "
+        'fix|close "<what you expect / why>" (it writes answer.md here).\n'
     )
 
 
@@ -428,10 +514,13 @@ def answer(project: str, report_id: str, decision: str, text: str) -> int:
     if status is None:
         print(f"no report {report_id} in {project}", file=sys.stderr)
         return 1
-    if decision not in DECISIONS:
+    approving = status["stage"] == "awaiting-approval" and decision.startswith(
+        "approve "
+    )
+    if decision not in DECISIONS and not approving:
         print(f"decision must be one of {', '.join(DECISIONS)}", file=sys.stderr)
         return 1
-    if status["stage"] != "awaiting-answer":
+    if status["stage"] not in WAITING:
         print(
             f"{report_id} is not waiting for an answer ({status['stage']})",
             file=sys.stderr,
@@ -447,6 +536,9 @@ def main(argv: list[str]) -> int:
         return answer(*argv[1:])
     if argv == ["watch"]:
         tick()
+        return 0
+    if argv == ["serve"]:
+        web.serve(load_config()["web"], home(), answer)
         return 0
     if argv == ["list"]:
         index = home() / "INDEX.md"
